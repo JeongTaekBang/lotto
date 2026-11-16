@@ -15,7 +15,7 @@ WorkUnit clone or a registered repository cannot serve an older copy of the
 Soul, and no half of an identity is ever assembled here.
 
 The hook is not fail-open for identity. A client that is missing, cannot
-start, times out or prints nothing, and a session whose Soul the store cannot
+start or prints nothing, and a session whose Soul the store cannot
 name, all end as that same refusal. A refusal is printed alone: no overlay
 that invites work, and no Coop letter is read, because reading marks a handoff
 letter read and a session that will stop must not consume one. The hook still
@@ -51,7 +51,6 @@ import sys
 from pathlib import Path
 import secrets
 import tempfile
-import time
 
 
 _RUNTIME_CONTEXT_FILENAME = "runtime-context.json"
@@ -63,13 +62,10 @@ _SOUL_VAULT_CLIENT_ENV = "FORREST_SOUL_VAULT_CLIENT"
 _MAIN_CHECKOUT = ("bjtPersonalProjects", "bjtForrest")
 _CARD_FIRST_WORDS = "[Soul Vault] identity loaded:"
 _REFUSAL_FIRST_WORDS = "identity not loaded:"
-# A harness that kills a slow hook opens the session with no text at all,
-# neither card nor refusal. Codex gives this hook 30 seconds (.codex/hooks.json
-# here and in every registered repository), so the whole run stays inside 25
-# and the client's share inside 8: its two calls take about 0.2 seconds.
-_HOOK_DEADLINE_SECONDS = 25
-_IDENTITY_DEADLINE_SECONDS = 8
-_COOP_DEADLINE_SECONDS = 20
+# The loader has no age cutoff. A native host can still stop a hook; that
+# yields neither a card nor a refusal, never successful identity/Coop loading.
+# AGENTS requires rerunning the loader in that case. Coop's hooks lesson:
+# fail-open observations cannot enforce a claim or stand in for its receipt.
 # Claude Code keeps at most this many characters of SessionStart stdout in
 # context. Above it the whole output is written to a tool-results file and only
 # a 2,000-character preview reaches the model (observed on Claude Code 2.1.270,
@@ -532,29 +528,20 @@ def _last_line(text: str) -> str:
 
 
 def _run_client(
-    client: Path, arguments: list[str], deadline: float,
+    client: Path, arguments: list[str],
 ) -> subprocess.CompletedProcess[str]:
     """Run the client once. Every way it cannot answer is a named refusal."""
     if not client.is_file():
         raise _IdentityRefused("service_unavailable", f"no Soul Vault client at {client}")
     try:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise subprocess.TimeoutExpired([str(client)], _IDENTITY_DEADLINE_SECONDS)
         return subprocess.run(
             [str(client), *arguments],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
-            timeout=remaining,
+            timeout=None,
         )
-    except subprocess.TimeoutExpired:
-        raise _IdentityRefused(
-            "service_unavailable",
-            f"the Soul Vault client {client} did not answer within "
-            f"{_IDENTITY_DEADLINE_SECONDS} seconds",
-        ) from None
     except OSError as exc:
         raise _IdentityRefused(
             "service_unavailable",
@@ -565,7 +552,6 @@ def _run_client(
 
 def _soul_vault(
     client: Path, agent: str, selected: dict[str, str] | None, published: str | None,
-    deadline: float,
 ) -> str:
     """The store's name for the selected Soul's vault, taken from data alone.
 
@@ -581,7 +567,7 @@ def _soul_vault(
     with none named, and a vault that answers to another display name are
     refused by name. A name is never answered from a neighbour's vault.
     """
-    done = _run_client(client, ["health", "--harness", agent], deadline)
+    done = _run_client(client, ["health", "--harness", agent])
     if done.returncode != 0:
         said = _last_line(done.stderr)
         code, separator, cause = said.partition(": ")
@@ -648,10 +634,9 @@ def _identity_card(agent: str) -> tuple[str, dict[str, str] | None, str, list[st
     """
     selected, published, source, warnings = _selected_soul()
     client = _soul_vault_client()
-    deadline = time.monotonic() + _IDENTITY_DEADLINE_SECONDS
-    vault = _soul_vault(client, agent, selected, published, deadline)
+    vault = _soul_vault(client, agent, selected, published)
     done = _run_client(
-        client, ["bootstrap", "--harness", agent, "--soul", vault, "--hook"], deadline,
+        client, ["bootstrap", "--harness", agent, "--soul", vault, "--hook"],
     )
     if done.stdout.startswith(_REFUSAL_FIRST_WORDS):
         raise _IdentityRefused(said=done.stdout)
@@ -686,7 +671,7 @@ def _project_overlay(repo_root: Path) -> tuple[str, list[str]]:
 
 
 def _coop_brief(
-    repo_root: Path, agent: str, deadline: float | None = None,
+    repo_root: Path, agent: str,
 ) -> tuple[str, list[str]]:
     """Perform the letter-read ritual, then load the read-only session card.
 
@@ -700,21 +685,16 @@ def _coop_brief(
         return "", [f"COOP BRIEF UNAVAILABLE: client missing: {client}"]
     parts: list[str] = []
     warnings: list[str] = []
-    own_deadline = time.monotonic() + _COOP_DEADLINE_SECONDS
-    deadline = own_deadline if deadline is None else min(deadline, own_deadline)
     for command, label, failure in (
         (["letter", "read"], "Coop handoff letters", "COOP LETTERS UNAVAILABLE"),
         (["brief"], "live Coop session card", "COOP BRIEF UNAVAILABLE"),
     ):
         argv = ["python3", str(client), *command, "--agent", agent]
         try:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired(argv, _COOP_DEADLINE_SECONDS)
             proc = subprocess.run(
-                argv, cwd=repo_root, capture_output=True, text=True, timeout=remaining,
+                argv, cwd=repo_root, capture_output=True, text=True, timeout=None,
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except OSError as exc:
             warnings.append(f"{failure}: {exc}")
             continue
         output = proc.stdout.strip()
@@ -900,7 +880,6 @@ def _body_context(
     profile: dict[str, str] | None,
     profile_source: str,
     warnings: list[str],
-    deadline: float,
 ) -> str:
     """What the hook itself owns, fitted behind an identity card that loaded."""
     overlay = ""
@@ -972,7 +951,7 @@ Forrest still works here with you, but the binder is gone:
     if overlay:
         sections.append(overlay)
     # Last, so nothing above can fail after a handoff letter was marked read.
-    coop, coop_warnings = _coop_brief(repo_root, agent, deadline)
+    coop, coop_warnings = _coop_brief(repo_root, agent)
     warnings.extend(coop_warnings)
     return _fit_host_context(agent, card, header, warnings, sections, coop)
 
@@ -990,7 +969,6 @@ def render(
     join the body's warnings behind a card and are dropped with a refusal,
     which is printed alone.
     """
-    deadline = time.monotonic() + _HOOK_DEADLINE_SECONDS
     try:
         card, profile, profile_source, warnings = _identity_card(agent)
     except _IdentityRefused as refused:
@@ -1000,7 +978,7 @@ def render(
     try:
         context = _body_context(
             agent, repo_root, body, card, profile, profile_source,
-            [*(notices or []), *warnings], deadline,
+            [*(notices or []), *warnings],
         )
     except Exception as exc:  # the body's own context stays fail-open behind the card
         context = (
