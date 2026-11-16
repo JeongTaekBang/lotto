@@ -1,10 +1,10 @@
 {
   "source": "bjtCoop",
-  "source_commit": "5aa624c564d8ba2968cf7a13d550e1a880148d87",
+  "source_commit": "b5862ad28afbe39ae393c121594682d31a62be8b",
   "files": {
     "coop.py": {
       "source_path": "coop/compat.py",
-      "sha256": "9713e81c6023d6dfcb5368faab22d0a3302d5c7281aaec1da6d637e9cddf7eb8"
+      "sha256": "e6817d972148f516a3847e05729533233f755e88d324e68bc4b7eb13e9bbb9b8"
     },
     "family-ledger.json": {
       "source_path": "coop/family-ledger.json",

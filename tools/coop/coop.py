@@ -85,6 +85,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import socket
 import sqlite3
 import subprocess
@@ -3875,10 +3876,23 @@ def cmd_brief(args):
             for row in list_learnings(conn, project=project, limit=-1)
         ]
         recent.sort(key=lambda item: item[0], reverse=True)
-        if recent:
-            print("Recent  : (project %s)" % project)
-            for _id, line in _window(recent, args.n):
-                print("  " + line)
+        # BJT approved this ten-row Recent page on 2026-11-16 after the
+        # 481 KB startup card was reproduced (Forrest Coop #3805/#3806).
+        # IDs, shared by entries and learnings, keep later pages stable when
+        # another writer adds history. Letters, todos and inbox stay whole.
+        candidates = [item for item in recent if args.before is None or item[0] < args.before]
+        page = candidates if args.n < 0 else candidates[:args.n]
+        remaining = len(candidates) - len(page)
+        print("Recent  : (project %s; total %d; shown %d; older remaining %d)" % (
+            project, len(recent), len(page), remaining,
+        ))
+        for _id, line in page:
+            print("  " + line)
+        command = ["python3", str(Path(__file__).resolve()), "brief",
+                   "--project", project, "--agent", agent]
+        if remaining and page:
+            print("  Next  : " + shlex.join(command + ["-n", str(args.n), "--before", str(page[-1][0])]))
+        print("  All   : " + shlex.join(command + ["-n", "-1"]))
         inbox = list_messages(
             conn, project=project, status=ACTIVE_MESSAGE_STATUSES,
             recipient_agent=agent, limit=-1,
@@ -4102,7 +4116,8 @@ def main(argv=None):
                        default=(name == "search"))
 
     s = sub.add_parser("brief")
-    s.add_argument("-n", type=int, default=-1, help="show N rows; -1 (default) reads all")
+    s.add_argument("-n", type=int, default=10, help="Recent rows per page (default 10); -1 reads all")
+    s.add_argument("--before", type=int, help="read Recent rows older than this ledger id")
     s.add_argument("--project")
     s.add_argument("--agent")
 
