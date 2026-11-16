@@ -54,11 +54,8 @@ import tempfile
 import time
 
 
-_PROJECT_BRIEF_MAX_BYTES = 16 * 1024
-_COOP_MAX_BYTES = 16 * 1024
 _RUNTIME_CONTEXT_FILENAME = "runtime-context.json"
 _RUNTIME_CONTEXT_SCHEMA_VERSION = 1
-_HOOK_PAYLOAD_MAX_BYTES = 1024 * 1024
 # The Soul Vault client of the family's main checkout, found the way the Coop
 # client finds the family ledger: an explicit path, else the checkout under
 # the home directory. Never the repository this script sits in.
@@ -235,9 +232,7 @@ def _read_hook_payload() -> dict[str, object]:
     """Read the one hook payload without blocking manual invocations."""
     if sys.stdin.isatty():
         return {}
-    raw = sys.stdin.buffer.read(_HOOK_PAYLOAD_MAX_BYTES + 1)
-    if len(raw) > _HOOK_PAYLOAD_MAX_BYTES:
-        raise ValueError("SessionStart payload is too large")
+    raw = sys.stdin.buffer.read()
     if not raw.strip():
         return {}
     payload = json.loads(raw)
@@ -264,7 +259,7 @@ def _record_managed_session_identity(payload: dict[str, object]) -> None:
         or payload.get("threadId")
         or ""
     ).strip()
-    if not session_id or len(session_id) > 200:
+    if not session_id:
         raise ValueError("managed SessionStart payload has no exact session id")
     target = Path(target_raw).expanduser().resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -456,8 +451,9 @@ class _IdentityRefused(Exception):
         )
 
 
-def _selected_soul() -> tuple[dict[str, str] | None, str, list[str]]:
-    """The registry coordinates of the Soul this session is for, and who gave them.
+def _selected_soul() -> tuple[dict[str, str] | None, str | None, str, list[str]]:
+    """The registry coordinates of the Soul this session is for, the logical
+    name of its vault when that was published with them, and who gave them.
 
     Managed project work belongs to the Soul fixed on its source conversation.
     The fenced supervisor pins that Soul from the exact WorkUnit descriptor,
@@ -485,7 +481,8 @@ def _selected_soul() -> tuple[dict[str, str] | None, str, list[str]]:
                 f"{'unreadable' if work_profile else 'missing'}); the default Soul is "
                 "not loaded in its place",
             )
-        return profile, f"managed WorkUnit Soul {work_soul_id}", []
+        vault = os.environ.get("FORREST_WORK_SOUL_VAULT", "").strip() or None
+        return profile, vault, f"managed WorkUnit Soul {work_soul_id}", []
 
     descriptor = _runtime_context_path()
     try:
@@ -502,7 +499,7 @@ def _selected_soul() -> tuple[dict[str, str] | None, str, list[str]]:
         json.JSONDecodeError,
         ValueError,
     ) as exc:
-        return None, str(descriptor), [
+        return None, None, str(descriptor), [
             "ACTIVE RUNTIME CONTEXT UNAVAILABLE: "
             f"{descriptor} ({exc}). The selected Soul's registry coordinates "
             "are unknown until the Forrest backend publishes this descriptor."
@@ -513,11 +510,13 @@ def _selected_soul() -> tuple[dict[str, str] | None, str, list[str]]:
         expected_soul_id=soul_id if isinstance(soul_id, str) else None,
     )
     if profile is None:
-        return None, str(descriptor), [
+        return None, None, str(descriptor), [
             "ACTIVE SOUL ROUTING UNAVAILABLE: runtime descriptor predates "
             "the canonical routing projection."
         ]
-    return profile, str(descriptor), []
+    vault = payload.get("soul_vault")
+    published = vault.strip() if isinstance(vault, str) else ""
+    return profile, published or None, str(descriptor), []
 
 
 def _soul_vault_client() -> Path:
@@ -565,17 +564,22 @@ def _run_client(
 
 
 def _soul_vault(
-    client: Path, agent: str, selected: dict[str, str] | None, deadline: float,
+    client: Path, agent: str, selected: dict[str, str] | None, published: str | None,
+    deadline: float,
 ) -> str:
     """The store's name for the selected Soul's vault, taken from data alone.
 
-    The client lists the souls its store holds (``health``). Nothing published
-    yet joins a registry ``soul_id`` to a vault name, so the rule is the one
-    that needs no join: the store's only soul vault, and only while it answers
-    to the selected Soul's registry display name. A store with several soul
-    vaults, and a session for a Soul that vault does not belong to (a guest,
-    a Soul the record does not hold), are refused by name. A name is never
-    answered from a neighbour's vault.
+    The client lists the souls its store holds (``health``). The descriptor
+    that names the Soul also names its vault (``soul_vault``, a logical name;
+    a WorkUnit's rides as ``FORREST_WORK_SOUL_VAULT``): that vault is the
+    Soul's when the store lists it as a soul's and it answers to the Soul's
+    registry display name. So a store may hold several soul vaults, as it
+    does once a guest is promoted (Soul L6), and each session still loads its
+    own. Where no name was published (no descriptor yet, an older one), the
+    rule is the one that needs no join: the store's only soul vault. A
+    published name the store does not list as a soul's, several soul vaults
+    with none named, and a vault that answers to another display name are
+    refused by name. A name is never answered from a neighbour's vault.
     """
     done = _run_client(client, ["health", "--harness", agent], deadline)
     if done.returncode != 0:
@@ -608,18 +612,29 @@ def _soul_vault(
         if selected is not None
         else "the default Soul"
     )
-    if len(souls) != 1:
-        names = ", ".join(name for name, _display in souls) or "none"
+    names = ", ".join(name for name, _display in souls) or "none"
+    if published is not None:
+        held = dict(souls)
+        if published not in held:
+            raise _IdentityRefused(
+                "soul_not_found",
+                f"the vault published for {who}, {published}, is not a soul's vault "
+                f"in the store (its soul vaults: {names}); another Soul's identity "
+                "is not loaded in its place",
+            )
+        name, display, which = published, held[published], "the vault published for it"
+    elif len(souls) != 1:
         raise _IdentityRefused(
             "soul_not_found",
             f"the store holds {len(souls)} soul vaults ({names}), and nothing "
             f"published says which one {who} owns",
         )
-    name, display = souls[0]
+    else:
+        (name, display), which = souls[0], "the store's only soul vault"
     if selected is not None and selected["display_name"] != display:
         raise _IdentityRefused(
             "soul_not_found",
-            f"this session is for {who}, and the store's only soul vault, {name}, "
+            f"this session is for {who}, and {which}, {name}, "
             f"answers to {display}; another Soul's identity is not loaded in its place",
         )
     return name
@@ -631,10 +646,10 @@ def _identity_card(agent: str) -> tuple[str, dict[str, str] | None, str, list[st
     Returns the card exactly as the client printed it, the selected Soul's
     registry coordinates, where those came from, and warnings about them.
     """
-    selected, source, warnings = _selected_soul()
+    selected, published, source, warnings = _selected_soul()
     client = _soul_vault_client()
     deadline = time.monotonic() + _IDENTITY_DEADLINE_SECONDS
-    vault = _soul_vault(client, agent, selected, deadline)
+    vault = _soul_vault(client, agent, selected, published, deadline)
     done = _run_client(
         client, ["bootstrap", "--harness", agent, "--soul", vault, "--hook"], deadline,
     )
@@ -657,22 +672,6 @@ def _read(path: Path) -> str:
         return ""
 
 
-def _clip(text: str, max_bytes: int, *, source: Path | str) -> str:
-    encoded = text.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return text
-    notice = (
-        f"\n\n[bounded at {max_bytes} bytes; read the complete file from {source}]"
-    ).encode("utf-8")
-    if len(notice) >= max_bytes:
-        return notice[:max_bytes].decode("utf-8", errors="ignore")
-    clipped = encoded[: max_bytes - len(notice)].decode(
-        "utf-8",
-        errors="ignore",
-    ).rstrip()
-    return clipped + notice.decode("utf-8")
-
-
 def _project_overlay(repo_root: Path) -> tuple[str, list[str]]:
     brief_path = repo_root / "PROJECT_BRIEF.md"
     brief = _read(brief_path)
@@ -681,7 +680,7 @@ def _project_overlay(repo_root: Path) -> tuple[str, list[str]]:
     return (
         "--- PROJECT_BRIEF.md — app-owned project overlay "
         f"({brief_path}) ---\n"
-        + _clip(brief, _PROJECT_BRIEF_MAX_BYTES, source=brief_path),
+        + brief,
         [],
     )
 
@@ -721,10 +720,20 @@ def _coop_brief(
         output = proc.stdout.strip()
         if proc.returncode != 0 or not output:
             detail = (proc.stderr or output or f"exit {proc.returncode}: no output").strip()
-            warnings.append(f"{failure}: {detail[:500]}")
+            warnings.append(f"{failure}: {detail}")
             continue
         parts.append(f"--- {label} ---\n{output}")
     return "\n\n".join(parts), warnings
+
+
+def _write_context_copy(text: str, prefix: str) -> Path:
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", prefix=prefix, suffix=".txt", delete=False,
+    ) as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+        return Path(handle.name).resolve()
 
 
 def _preserve_coop_context(text: str, agent: str) -> str:
@@ -735,14 +744,7 @@ def _preserve_coop_context(text: str, agent: str) -> str:
     The Coop database remains its durable owner.
     """
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", prefix="forrest-coop-context-", suffix=".txt",
-            delete=False,
-        ) as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-            source = Path(handle.name).resolve()
+        source = _write_context_copy(text, "forrest-coop-context-")
     except OSError as exc:
         return (
             "--- COOP HANDOFF UNAVAILABLE ---\n"
@@ -752,7 +754,7 @@ def _preserve_coop_context(text: str, agent: str) -> str:
             "`python3 tools/coop/coop.py show <id>` to read their bodies."
         )
     return (
-        "--- Coop handoff and session card not inlined (host limit) ---\n"
+        f"--- Coop handoff and session card not inlined (host limit; {len(text):,} chars) ---\n"
         "Read the complete output with the Read tool before your first reply:\n"
         f"{source}\n"
         "Delivered letters are already marked read; rerunning `letter read` will not repeat them."
@@ -836,8 +838,6 @@ def _fit_host_context(
     limit = _HOST_CONTEXT_MAX_CHARS.get(agent)
     demoted: list[tuple[str, str, int]] = []
     coop_read_first = ""
-    if len(coop.encode("utf-8")) > _COOP_MAX_BYTES:
-        coop_read_first, coop = _preserve_coop_context(coop, agent), ""
     if limit is None:
         return _assemble(
             header, warnings, demoted, sections, coop, limit=None,
@@ -872,19 +872,23 @@ def _fit_host_context(
         coop_read_first, coop = _preserve_coop_context(coop, agent), ""
     rendered = current()
     if _host_chars(rendered) > room:
-        # Last resort: never hand the host something it will replace with a
-        # preview. The visible cut takes the tail of the hook's own text and
-        # never a read-first pointer: a letter already marked read is reachable
-        # only through its pointer. When the card leaves no room for the
-        # header and the pointers, nothing is cut and the output goes whole
-        # into the file the host keeps for it, card first.
-        closer = f"\n\n[bounded at the host limit]\n\n{_CONTEXT_CLOSE}"
-        pointers = _assemble(
-            header, [], demoted, [], "", limit=limit, coop_read_first=coop_read_first,
+        # Preserve every warning/coordinate before replacing inline text.
+        # If even the pointers cannot fit, give the host the whole output;
+        # the identity card remains first in the host's own overflow file.
+        try:
+            source = _write_context_copy(rendered, "forrest-body-context-")
+        except OSError:
+            return rendered
+        pointer = (
+            f"--- complete body context not inlined (host limit; {len(rendered):,} chars) ---\n"
+            "Read the complete warnings and body context before your first reply:\n"
+            f"{source}"
         )
-        keep = room - len(closer)
-        if keep >= len(pointers) - len(_CONTEXT_CLOSE):
-            rendered = rendered[:keep].rstrip() + closer
+        selected = _assemble(
+            header, [pointer], demoted, [], "", limit=limit, coop_read_first=coop_read_first,
+        )
+        if _host_chars(selected) <= room:
+            rendered = selected
     return rendered
 
 
@@ -936,7 +940,7 @@ Forrest still works here with you, but the binder is gone:
             if retired
             else f"""This is Forrest's terminal channel for the registered Git development body at {repo_root}.
 
-- PROJECT_BRIEF.md is this project's bounded overlay; Git is the code source of truth."""
+- PROJECT_BRIEF.md is this project's overlay; Git is the code source of truth."""
         )
     else:
         raise ValueError(f"unsupported Forrest terminal body: {body}")

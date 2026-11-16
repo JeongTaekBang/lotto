@@ -178,7 +178,6 @@ HANDOFF_STEMS = (
     "new-session-reminder", "context-dump",
 )
 COOP_SCHEMA_VERSION = 6
-BRIEF_ITEM_LIMIT = 10
 # Settled client receipt files (committed / rejected) are deleted after a
 # day, checked at most hourly; uncertain ones stay until reconciled (Coop
 # Quest "the-owner-file-fails-closed").
@@ -979,7 +978,7 @@ def detect_project(cli_value=None, cwd=None):
         common = subprocess.run(
             ["git", "-C", cwd or os.getcwd(), "rev-parse",
              "--path-format=absolute", "--git-common-dir"],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True, timeout=None,
         )
         git_dir = common.stdout.strip() if common.returncode == 0 else ""
         if git_dir and os.path.basename(git_dir) == ".git":
@@ -989,7 +988,7 @@ def detect_project(cli_value=None, cwd=None):
     try:
         top = subprocess.run(
             ["git", "-C", cwd or os.getcwd(), "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True, timeout=None,
         )
         if top.returncode == 0 and top.stdout.strip():
             return os.path.basename(top.stdout.strip())
@@ -1198,7 +1197,7 @@ def _record_event(conn, kind, entry_id, event, actor, *, from_status="",
     )
 
 
-def list_events(conn, entry_id, *, kind=None, limit=200):
+def list_events(conn, entry_id, *, kind=None, limit=-1):
     """Every recorded transition of one id, oldest first (read-only).
 
     Entries, letters and learnings share one id space, messages have their
@@ -1264,8 +1263,6 @@ def add_entry(conn, kind, title, body="", project=None, agent=None,
     if priority is not None and kind != "todo":
         raise ValueError("only a todo has a priority")
     final_priority = (priority or "").strip() if kind == "todo" else ""
-    if len(final_priority) > 24:
-        raise ValueError("priority is a short word (at most 24 characters)")
     created = now_iso()
     author = require_canonical_identity(agent or detect_agent())
     status = "open" if kind == "todo" else ""
@@ -1962,7 +1959,7 @@ def _fts_match(query):
     return " ".join('"%s"' % term.replace('"', "") for term in query.split())
 
 
-def search_rows(conn, query, kind=None, limit=10, *, project=None, status=None,
+def search_rows(conn, query, kind=None, limit=-1, *, project=None, status=None,
                 assignee=None, taken_by=None):
     """Search with every structured filter applied *before* LIMIT.
 
@@ -1997,7 +1994,7 @@ def search_rows(conn, query, kind=None, limit=10, *, project=None, status=None,
 
 
 def list_entries(conn, *, query=None, kind=None, project=None, status=None,
-                 assignee=None, taken_by=None, limit=100):
+                 assignee=None, taken_by=None, limit=-1):
     """Return newest/ranked entries under one provider-neutral filter API."""
     if query:
         return search_rows(
@@ -2346,7 +2343,7 @@ def read_letters(conn, *, agent, project=None, letter_ids=None):
 
 def list_letters(conn, *, query=None, project=None, status=None,
                  addressed_to=None, worker_agent=None, newest_first=False,
-                 limit=100):
+                 limit=-1):
     """Return letters, active ones first, then newest (or newest only).
 
     ``addressed_to`` keeps letters whose recipient is that agent or any
@@ -2480,7 +2477,7 @@ def get_learning(conn, learning_id):
     ).fetchone()
 
 
-def list_learnings(conn, *, query=None, project=None, scope=None, limit=100):
+def list_learnings(conn, *, query=None, project=None, scope=None, limit=-1):
     """Return typed learnings: FTS-ranked for a query, newest otherwise.
 
     ``project`` and ``scope`` apply before LIMIT, as every entries filter
@@ -2543,9 +2540,9 @@ def _normalize_intent(intent, *, strict=True):
     value, and the rows written before the set was closed keep theirs.
     """
     value = (intent or "request").strip().lower()
-    if not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", value):
+    if not re.fullmatch(r"[a-z][a-z0-9_.-]*", value):
         raise ValueError(
-            "intent must match [a-z][a-z0-9_.-]{0,63}",
+            "intent must match [a-z][a-z0-9_.-]*",
         )
     if strict and value not in MESSAGE_INTENTS:
         raise ValueError(
@@ -2562,8 +2559,6 @@ def _normalize_artifact_refs(artifact_refs):
         value = str(raw).strip()
         if not value or value in seen:
             continue
-        if len(value) > 2000:
-            raise ValueError("artifact ref must be at most 2000 characters")
         refs.append(value)
         seen.add(value)
     return refs
@@ -2694,7 +2689,7 @@ def message_artifact_refs(row):
 
 def list_messages(conn, *, query=None, project=None, status=None,
                   recipient_agent=None, sender_agent=None, thread_id=None,
-                  limit=100):
+                  limit=-1):
     """``status`` is one value or a sequence of them; like every other
     predicate it applies before the LIMIT."""
     where, params = [], []
@@ -3068,7 +3063,7 @@ def list_review_rounds(conn, review_id):
 
 
 def list_reviews(conn, *, query=None, project=None, status=None,
-                 reviewer_agent=None, requester_agent=None, limit=100):
+                 reviewer_agent=None, requester_agent=None, limit=-1):
     where, params = [], []
     for column, value in (
         ("project", project), ("status", status),
@@ -3433,6 +3428,15 @@ def print_learning(row):
             print("\n%s: %s" % (field, row[field]))
 
 
+def _window(rows, limit):
+    """An explicit CLI window says how much it leaves out and how to read all."""
+    shown = rows if limit < 0 else rows[:limit]
+    yield from shown
+    omitted = len(rows) - len(shown)
+    if omitted:
+        print("(%d shown; %d omitted; repeat this command with -n -1 for all)" % (len(shown), omitted))
+
+
 def cmd_recent(args):
     """Newest entries, typed learnings and letters, interleaved by their
     shared ledger id."""
@@ -3442,25 +3446,25 @@ def cmd_recent(args):
     if args.kind != "note":
         lines.extend(
             (r["id"], format_row(r))
-            for r in list_entries(conn, kind=args.kind, project=project, limit=args.n)
+            for r in list_entries(conn, kind=args.kind, project=project, limit=-1)
         )
     if args.kind in (None, "learning"):
         lines.extend(
             (row["id"], format_learning(row))
-            for row in list_learnings(conn, project=project, limit=args.n)
+            for row in list_learnings(conn, project=project, limit=-1)
         )
     if args.kind in (None, "note"):
         lines.extend(
             (row["id"], format_letter(row))
             for row in list_letters(
-                conn, project=project, newest_first=True, limit=args.n,
+                conn, project=project, newest_first=True, limit=-1,
             )
         )
     conn.close()
     lines.sort(key=lambda item: item[0], reverse=True)
     if not lines:
         print("coop: no entries yet")
-    for _id, line in lines[:args.n]:
+    for _id, line in _window(lines, args.n):
         print(line)
 
 
@@ -3468,24 +3472,24 @@ def cmd_search(args):
     conn = connect()
     project = None if args.all_projects else detect_project(args.project)
     rows = [] if args.kind == "note" else list_entries(
-        conn, query=args.query, kind=args.kind, project=project, limit=args.n,
+        conn, query=args.query, kind=args.kind, project=project, limit=-1,
     )
     # Retrieval-first ("what did this framework teach?"): the typed
     # learnings print ahead of the entries a query also matched.
     learnings = list_learnings(
-        conn, query=args.query, project=project, limit=args.n,
+        conn, query=args.query, project=project, limit=-1,
     ) if args.kind in (None, "learning") else []
     letters = list_letters(
-        conn, query=args.query, project=project, limit=args.n,
+        conn, query=args.query, project=project, limit=-1,
     ) if args.kind in (None, "note") else []
     conn.close()
     if not rows and not learnings and not letters:
         print("coop: no match for %r" % args.query)
-    for row in learnings:
+    for row in _window(learnings, args.n):
         print(format_learning(row))
-    for r in rows:
+    for r in _window(rows, args.n):
         print(format_row(r))
-    for row in letters:
+    for row in _window(letters, args.n):
         print(format_letter(row))
 
 
@@ -3566,13 +3570,13 @@ def cmd_letter_list(args):
             project=None if args.all_projects else detect_project(args.project),
             status=None if args.all else ACTIVE_LETTER_STATUSES,
             addressed_to=agent,
-            limit=args.n,
+            limit=-1,
         )
     finally:
         conn.close()
     if not rows:
         print("coop: no letters for %s" % agent)
-    for row in rows:
+    for row in _window(rows, args.n):
         print(format_letter(row))
 
 
@@ -3617,13 +3621,13 @@ def cmd_inbox(args):
             project=None if args.all_projects else detect_project(args.project),
             status=None if args.all else ACTIVE_MESSAGE_STATUSES,
             recipient_agent=agent,
-            limit=args.n,
+            limit=-1,
         )
     finally:
         conn.close()
     if not rows:
         print("coop: inbox empty for %s" % agent)
-    for row in rows:
+    for row in _window(rows, args.n):
         print(format_message(row))
 
 
@@ -3636,13 +3640,13 @@ def cmd_messages(args):
             project=None if args.all_projects else detect_project(args.project),
             status=args.status,
             thread_id=args.thread,
-            limit=args.n,
+            limit=-1,
         )
     finally:
         conn.close()
     if not rows:
         print("coop: no messages")
-    for row in rows:
+    for row in _window(rows, args.n):
         print(format_message(row))
 
 
@@ -3800,27 +3804,22 @@ def _print_brief_letters(conn, project, agent):
     so it cannot silently drop out of every session card."""
     unread = list_letters(
         conn, project=project, status="unread", addressed_to=agent,
-        limit=BRIEF_ITEM_LIMIT + 1,
+        limit=-1,
     )
     working = list_letters(
         conn, project=project, status="working", worker_agent=agent,
-        limit=BRIEF_ITEM_LIMIT + 1,
+        limit=-1,
     )
     parked = letter_counts(conn, project=project, addressed_to=agent)["read"]
     if not (unread or working or parked):
         return
 
-    def count(rows):  # rows is a LIMIT + 1 probe
-        return "%d+" % BRIEF_ITEM_LIMIT if len(rows) > BRIEF_ITEM_LIMIT else str(len(rows))
-
     hint = " — `coop.py letter read` prints and marks them read" if unread else ""
     print("Letters : (%s in %s) %s unread · %s working%s" % (
-        agent, project, count(unread), count(working), hint,
+        agent, project, len(unread), len(working), hint,
     ))
-    for row in unread[:BRIEF_ITEM_LIMIT] + working[:BRIEF_ITEM_LIMIT]:
+    for row in unread + working:
         print("  " + format_letter(row))
-    if len(unread) > BRIEF_ITEM_LIMIT or len(working) > BRIEF_ITEM_LIMIT:
-        print("  … more — `coop.py letter list`")
     if parked:
         print("  (%d read but not started — `coop.py letter list`)" % parked)
 
@@ -3853,38 +3852,36 @@ def cmd_brief(args):
         todos = {
             row["id"]: row for row in list_entries(
                 conn, kind="todo", status=TODO_ACTIVE_STATUSES, project=project,
-                assignee=(agent, ""), limit=BRIEF_ITEM_LIMIT + 1,
+                assignee=(agent, ""), limit=-1,
             )
         }
         for row in list_entries(
             conn, kind="todo", status="taken", project=project,
-            taken_by=agent, limit=BRIEF_ITEM_LIMIT + 1,
+            taken_by=agent, limit=-1,
         ):
             todos.setdefault(row["id"], row)
         todos = [todos[key] for key in sorted(todos, reverse=True)]
         if todos:
             print("Todos   : (%s's and unassigned, in %s)" % (agent, project))
-            for r in todos[:BRIEF_ITEM_LIMIT]:
+            for r in todos:
                 print("  " + format_row(r))
-            if len(todos) > BRIEF_ITEM_LIMIT:
-                print("  … more — `coop.py recent --kind todo -n 50`")
         # A learning is typed since schema v4, no longer an entry: interleave
         # both by their shared ledger id so a fresh learning stays on the card.
         recent = [
             (r["id"], format_row(r))
-            for r in list_entries(conn, project=project, limit=args.n)
+            for r in list_entries(conn, project=project, limit=-1)
         ] + [
             (row["id"], format_learning(row))
-            for row in list_learnings(conn, project=project, limit=args.n)
+            for row in list_learnings(conn, project=project, limit=-1)
         ]
         recent.sort(key=lambda item: item[0], reverse=True)
         if recent:
             print("Recent  : (project %s)" % project)
-            for _id, line in recent[:args.n]:
+            for _id, line in _window(recent, args.n):
                 print("  " + line)
         inbox = list_messages(
             conn, project=project, status=ACTIVE_MESSAGE_STATUSES,
-            recipient_agent=agent, limit=5,
+            recipient_agent=agent, limit=-1,
         )
         if inbox:
             print("Inbox   : (agent %s)" % agent)
@@ -4019,7 +4016,7 @@ def main(argv=None):
         if name == "supersede":
             s.add_argument("--by", type=int, help="the letter that replaces it")
     s = letter_sub.add_parser("list", help="letters addressed to you (read-only)")
-    s.add_argument("-n", type=int, default=20)
+    s.add_argument("-n", type=int, default=-1, help="show N rows; -1 (default) reads all")
     s.add_argument("--all", action="store_true",
                    help="include done/abandoned/superseded")
     s.add_argument("--all-projects", action="store_true")
@@ -4039,7 +4036,7 @@ def main(argv=None):
     def add_for_dad(s):
         s.add_argument("--for-dad", metavar="LINES",
                        help="two or three Korean lines to Dad, at most four (cut"
-                            " at 1,200 characters): what was done, where it"
+                            " in the notification view at 1,200 characters): what was done, where it"
                             " landed, whether he must act; required when the"
                             " close reports taken work; '-' reads stdin")
 
@@ -4084,6 +4081,9 @@ def main(argv=None):
     s.add_argument("--force", action="store_true")
     add_for_dad(s)
     s.add_argument("--agent")
+    s = sub.add_parser("notification", help="read a notification record without sending it")
+    s.add_argument("outbox_id")
+
     s = sub.add_parser("events", help="the append-only transition log of one id")
     s.add_argument("id", type=int)
     s.add_argument("--kind", choices=("todo", "history", "letter", "learning",
@@ -4095,14 +4095,14 @@ def main(argv=None):
         s = sub.add_parser(name)
         if name == "search":
             s.add_argument("query")
-        s.add_argument("-n", type=int, default=10)
+        s.add_argument("-n", type=int, default=-1, help="show N rows; -1 (default) reads all")
         s.add_argument("--kind", choices=KINDS)
         s.add_argument("--project")
         s.add_argument("--all-projects", action="store_true",
                        default=(name == "search"))
 
     s = sub.add_parser("brief")
-    s.add_argument("-n", type=int, default=5)
+    s.add_argument("-n", type=int, default=-1, help="show N rows; -1 (default) reads all")
     s.add_argument("--project")
     s.add_argument("--agent")
 
@@ -4117,14 +4117,14 @@ def main(argv=None):
     s.add_argument("--agent")
 
     s = sub.add_parser("inbox")
-    s.add_argument("-n", type=int, default=20)
+    s.add_argument("-n", type=int, default=-1, help="show N rows; -1 (default) reads all")
     s.add_argument("--all", action="store_true", help="include completed messages")
     s.add_argument("--all-projects", action="store_true")
     s.add_argument("--project")
     s.add_argument("--agent")
 
     s = sub.add_parser("messages")
-    s.add_argument("-n", type=int, default=50)
+    s.add_argument("-n", type=int, default=-1, help="show N rows; -1 (default) reads all")
     s.add_argument("--query")
     s.add_argument("--status", choices=MESSAGE_STATUSES)
     s.add_argument("--thread")
@@ -4178,6 +4178,9 @@ def main(argv=None):
         cmd_sha(args)
     elif args.cmd in ("take", "release", "done", "abandon", "status"):
         cmd_status(args)
+    elif args.cmd == "notification":
+        result = office_call("get_notification", {"outbox_id": args.outbox_id}, mutating=False)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
     elif args.cmd == "events":
         cmd_events(args)
     elif args.cmd == "recent":
@@ -4371,14 +4374,14 @@ def office_call(method, params=None, *, path=None, mutating=True, request_id=Non
         )
         opener = urlrequest.build_opener(urlrequest.ProxyHandler({}), _NoRedirect())
         try:
-            response = opener.open(req, timeout=15)
+            response = opener.open(req, timeout=None)
         except urlerror.HTTPError as exc:
             response = exc
         with response:
             status = response.status
             if status in (401, 403, 422):
                 receipt.update(verdict="rejected", http_status=status)
-            raw = response.read(2 * 1024 * 1024 + 1)
+            raw = response.read()
         try:
             domain = json.loads(raw)
         except (ValueError, UnicodeDecodeError):
