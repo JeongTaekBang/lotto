@@ -10,11 +10,14 @@ retrieve past learnings when they hit a problem, or there is no growth loop.
 
 Letters are Memory L6's past-self → future-self handoffs (schema v3): a
 dedicated table with a six-state machine — unread → read → working → done,
-plus abandoned / superseded. `note` writes one (optionally `--to` an agent;
-without a recipient it is for any future session of the project). The
-session ritual is `letter read` (the only command that marks letters read),
-`letter start <id>` when acting on one, `letter ack <id> --body …` when it
-shipped. A take from a terminal (`take`, `message-claim`) is a take the
+plus abandoned / superseded. A letter is its writer's own (Coop Quest
+"a-letter-carries-itself": `from_brain == to_brain`): `note` writes one for
+the same brain's next session in the project and names no other recipient,
+and the brain keeps at most one live letter there. Another brain gets a
+message (`send`). The session ritual is `letter read` (the only command that
+marks a letter read; it prints the live letter again while it lives),
+`letter start <id>` when acting on it, `letter ack <id> --body …` when it
+shipped, or `letter abandon <id> --reason …`. A take from a terminal (`take`, `message-claim`) is a take the
 office records: an observed session that owes an outcome within three hours,
 discharged by the taker's own `done`/`release`/`abandon` (Coop Quest
 "adopting-a-take", "an-outcome-is-owed"), which carry `--for-dad`, the two
@@ -127,13 +130,15 @@ ACTIVE_LETTER_STATUSES = ("unread", "read", "working")
 # illegal transition and is refused, never coerced. ``ack`` closes from
 # ``read`` or ``working`` ("skipping working is fine", Coop Quest
 # "a-letter-carries-itself"); a later ``read`` of a live letter is no
-# transition but bumps ``read_count`` (transition_letter, read_letters).
+# transition but bumps ``read_count`` (transition_letter, read_letters);
+# ``abandon`` closes a live letter with its reason. ``superseded`` is no
+# command: "superseded는 편지한테 저절로 일어나" — the brain's next letter
+# enters it (add_letter), so ``superseded_by`` always names that letter.
 LETTER_TRANSITIONS = {
     "read": (("unread",), "read"),
     "start": (("read",), "working"),
     "ack": (("read", "working"), "done"),
     "abandon": (ACTIVE_LETTER_STATUSES, "abandoned"),
-    "supersede": (ACTIVE_LETTER_STATUSES, "superseded"),
 }
 REVIEW_STATUSES = (
     "open", "claimed", "changes_requested", "approved", "superseded",
@@ -196,6 +201,14 @@ class LetterNotFound(LookupError):
 
 class LetterTransitionError(ValueError):
     """The letter's state or address does not admit the requested move."""
+
+
+class LetterAddressError(ValueError):
+    """A letter was asked to name a brain other than its writer.
+
+    Coop Quest "a-letter-carries-itself": "편지를 편지로 만드는 불변 조건은
+    자기한테 쓰는 편지라는 거야" — another brain is reached by a message.
+    """
 
 
 class LedgerUnavailable(RuntimeError):
@@ -2049,6 +2062,17 @@ def list_projects(conn):
 # ``entries`` and ``learning_entries`` (_next_ledger_id), so a bare
 # "coop #N" names exactly one row. Every move is an explicit command; nothing
 # here polls, claims or notifies.
+#
+# A letter is its writer's own (Coop Quest "a-letter-carries-itself"):
+# "쓰는 쪽 정체성을 한 번 확정해서 두 칼럼에 똑같이 넣을 뿐이야", so since
+# 2026-11-30 ``recipient_agent`` holds the author. A brain's letters in a
+# project are the rows addressed to it; the next session there reads the
+# newest live one ("다음 세션은 편지를 딱 하나 읽어. 제일 최근의 살아 있는
+# 편지"). The project is the place that session starts in: the letter took
+# the place of a repository's top-level NEW-SESSION-REMINDER.md, which the
+# session starting there read ("markdown-was-never-multi-writer"). Rows
+# written before name another brain or none (any session of the project);
+# they keep their history and their author may still close them.
 
 
 def _next_ledger_id(conn):
@@ -2096,17 +2120,27 @@ def _reserve_entry_id(conn, ledger_id):
 
 def add_letter(conn, subject, *, body="", recipient_agent=None,
                author_agent=None, project=None, machine=None):
-    """Write one unread letter and return its id.
+    """Write one unread letter for the author's next session; return its id.
 
-    ``recipient_agent=None`` addresses any future session of ``project``.
+    The letter is the author's own: ``recipient_agent`` is stored as the
+    author. The parameter stays only because a client exported before
+    2026-11-30 sends it with every note (the office binds every parameter a
+    client sends); it admits nothing but empty or the author's own id, and
+    any other brain raises LetterAddressError before anything is written.
     """
     text = (subject or "").strip()
     if not text:
         raise ValueError("letter subject must not be empty")
-    recipient = (recipient_agent or "").strip() or None
     author = require_canonical_identity((author_agent or "").strip() or detect_agent())
-    if recipient is not None:
-        require_canonical_identity(recipient, role="recipient")
+    named = (recipient_agent or "").strip()
+    if named and named != author:
+        raise LetterAddressError(
+            "a letter is its writer's own (Coop Quest a-letter-carries-itself):"
+            " %s writes for its own next session and cannot address %s; send"
+            " %s a message instead: coop.py send --to %s \"<subject>\" -b -"
+            % (author, named, named, named)
+        )
+    recipient = author
     assert_no_handoff_pointer(body or "")
     scope = project or detect_project()
     host = machine or detect_machine()
@@ -2123,16 +2157,16 @@ def add_letter(conn, subject, *, body="", recipient_agent=None,
         )
         _reserve_entry_id(conn, letter_id)
         # One live letter per brain (Coop Quest "a-letter-carries-itself"):
-        # the new letter replaces every other live letter this author wrote
-        # in this project to the same address (Forrest keeps `--to`, so the
-        # address is part of "the same brain's letter"). Each old one keeps
-        # its reads and start, points at the new id and gets its own event,
-        # so the chain reads both ways.
+        # "write_letter는 새 편지를 넣고 나서, 같은 브레인의 다른 살아 있는
+        # 편지를 전부 대체해" — every other live letter this brain's next
+        # session in the project would read, whoever wrote an older one.
+        # Each keeps its reads and start, points at the new id and gets its
+        # own event, so the chain reads both ways.
         stale = conn.execute(
-            "SELECT id, status FROM letters WHERE project=? AND author_agent=?"
-            " AND recipient_agent IS ? AND status IN ('unread','read','working')"
+            "SELECT id, status FROM letters WHERE project=? AND recipient_agent=?"
+            " AND status IN ('unread','read','working')"
             " AND id != ? ORDER BY id",
-            (scope, author, recipient, letter_id),
+            (scope, recipient, letter_id),
         ).fetchall()
         for old in stale:
             conn.execute(
@@ -2143,7 +2177,7 @@ def add_letter(conn, subject, *, body="", recipient_agent=None,
             _record_event(
                 conn, "letter", old["id"], "supersede", author,
                 from_status=old["status"], to_status="superseded",
-                reason="a newer letter from the same author to the same address",
+                reason="the same brain's newer letter in the project",
                 payload={"superseded_by": letter_id},
             )
         conn.commit()
@@ -2163,11 +2197,13 @@ def get_letter(conn, letter_id):
 def _check_transition(row, action, agent):
     """Refuse ``action`` unless ``agent`` may apply it to ``row`` now.
 
-    Addressing mirrors the mailbox: reading, starting and acking belong to
-    the recipient (anyone, for a letter to any session); the author may also
-    withdraw or replace a letter it wrote. Like a claimed message, a working
-    letter belongs to the agent that started it: only that worker may ack it,
-    and only the worker or the author may abandon or replace it.
+    Reading, starting and acking belong to the brain the letter is for: its
+    author, since a letter is its writer's own. A letter written before
+    2026-11-30 may name another brain (it moves for that brain) or none (any
+    session of the project). The author may also abandon a letter it wrote.
+    Like a claimed message, a working letter belongs to the agent that
+    started it: only that worker may ack it, and only the worker or the
+    author may abandon it.
     """
     if row["status"] == "working" and agent != row["worker_agent"]:
         if action == "ack" or row["author_agent"] != agent:
@@ -2177,7 +2213,7 @@ def _check_transition(row, action, agent):
                 )
             )
     addressed = row["recipient_agent"] is None or row["recipient_agent"] == agent
-    if action in ("abandon", "supersede"):
+    if action == "abandon":
         addressed = addressed or row["author_agent"] == agent
     if not addressed:
         raise LetterTransitionError(
@@ -2197,17 +2233,29 @@ def _check_transition(row, action, agent):
 
 
 def transition_letter(conn, letter_id, action, *, agent, body=None,
-                      superseded_by=None):
+                      superseded_by=None, reason=None):
     """Apply one explicit state-machine move; return the updated row.
 
-    ``ack`` requires a non-empty ``body`` (what shipped); ``supersede`` may
-    name the letter that replaces this one. Raises LetterNotFound,
+    ``ack`` requires a non-empty ``body`` (what shipped); ``abandon`` a
+    non-empty ``reason`` ("abandon은 살아 있는 편지를 이유와 함께 닫고"),
+    recorded on its event. A letter is superseded only by its brain's next
+    letter (add_letter), never by a command: ``superseded_by`` stays only
+    because a client exported before 2026-11-30 sends it, always None, with
+    every move, and any value is refused. Raises LetterNotFound,
     LetterTransitionError (illegal state or address) or ValueError (input).
     """
+    if action == "supersede":
+        raise ValueError(
+            "a letter is superseded only by its brain's next letter (Coop Quest"
+            " a-letter-carries-itself): write it with `coop.py note`, or close"
+            " this one with `coop.py letter abandon <id> --reason …`"
+        )
     if action not in LETTER_TRANSITIONS:
         raise ValueError(
             "letter action must be one of: %s" % ", ".join(LETTER_TRANSITIONS),
         )
+    if superseded_by is not None:
+        raise ValueError("a letter is superseded only by its brain's next letter")
     actor = (agent or "").strip()
     if not actor:
         raise ValueError("a letter transition needs the acting agent")
@@ -2220,8 +2268,12 @@ def transition_letter(conn, letter_id, action, *, agent, body=None,
         assert_no_handoff_pointer(ack_body)
     elif body is not None:
         raise ValueError("only ack takes a body")
-    if superseded_by is not None and action != "supersede":
-        raise ValueError("only supersede names a superseding letter")
+    why = (reason or "").strip()
+    if action == "abandon":
+        if not why:
+            raise ValueError("letter abandon requires a reason: say why it is not acted on")
+    elif reason is not None:
+        raise ValueError("only abandon takes a reason")
     target = LETTER_TRANSITIONS[action][1]
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -2229,19 +2281,6 @@ def transition_letter(conn, letter_id, action, *, agent, body=None,
         if row is None:
             raise LetterNotFound("no letter with id %d" % letter_id)
         _check_transition(row, action, actor)
-        if superseded_by is not None:
-            if superseded_by == letter_id:
-                raise ValueError("a letter cannot supersede itself")
-            replacement = get_letter(conn, superseded_by)
-            if replacement is None:
-                raise ValueError("no superseding letter with id %d" % superseded_by)
-            if replacement["status"] not in ACTIVE_LETTER_STATUSES:
-                # A replacement that is itself closed or replaced would leave
-                # the handoff with nowhere to go (and allow A→B→A cycles).
-                raise ValueError(
-                    "letter #%d is %s and cannot replace another"
-                    % (superseded_by, replacement["status"]),
-                )
         stamp = now_iso()
         if action == "read" and row["status"] != "unread":
             # A later read of a live letter: the count and time move, the
@@ -2256,14 +2295,13 @@ def transition_letter(conn, letter_id, action, *, agent, body=None,
         bump = 1 if action == "read" else 0
         cur = conn.execute(
             "UPDATE letters SET status=?, worker_agent=?, ack_body=?,"
-            " superseded_by=?, read_count=read_count+?,"
+            " read_count=read_count+?,"
             " last_read_at=CASE WHEN ?=1 THEN ? ELSE last_read_at END,"
             " updated_at=? WHERE id=? AND status=?",
             (
                 target,
                 actor if action == "start" else row["worker_agent"],
                 row["ack_body"] if ack_body is None else ack_body,
-                row["superseded_by"] if superseded_by is None else superseded_by,
                 bump, bump, stamp,
                 stamp, letter_id, row["status"],
             ),
@@ -2272,11 +2310,7 @@ def transition_letter(conn, letter_id, action, *, agent, body=None,
             raise LetterTransitionError("letter #%d changed concurrently" % letter_id)
         _record_event(
             conn, "letter", letter_id, action, actor,
-            from_status=row["status"], to_status=target,
-            payload=(
-                {"superseded_by": superseded_by} if superseded_by is not None
-                else None
-            ),
+            from_status=row["status"], to_status=target, reason=why,
         )
         conn.commit()
         return get_letter(conn, letter_id)
@@ -2286,13 +2320,16 @@ def transition_letter(conn, letter_id, action, *, agent, body=None,
 
 
 def read_letters(conn, *, agent, project=None, letter_ids=None):
-    """Mark letters read and return them: the `letter read` ritual.
+    """Read letters and return them: the `letter read` ritual.
 
-    With ids, exactly those letters; each must be unread and addressed to
-    ``agent``, and one refusal rolls the whole call back. Without ids, every
-    unread letter addressed to ``agent`` or to any session (in ``project``
-    when given), oldest first. Only an explicit read changes state — `brief`
-    and `letter list` never mark anything read.
+    Without ids, ``agent``'s live letter in ``project`` — its newest letter
+    still unread, read or working, one per project when ``project`` is None
+    ("다음 세션은 편지를 딱 하나 읽어. 제일 최근의 살아 있는 편지"). With
+    ids, exactly those letters; each must be live and ``agent``'s to read,
+    and one refusal rolls the whole call back. The first read is the
+    transition; a later read of a live letter returns it again and only its
+    count and time move. Only an explicit read writes — `brief` and
+    `letter list` never mark anything read.
     """
     actor = (agent or "").strip()
     if not actor:
@@ -2309,12 +2346,15 @@ def read_letters(conn, *, agent, project=None, letter_ids=None):
                 _check_transition(row, "read", actor)
                 rows.append(row)
         else:
-            rows = conn.execute(
-                "SELECT * FROM letters WHERE status='unread'"
-                " AND (recipient_agent=? OR recipient_agent IS NULL)"
-                " AND (? IS NULL OR project=?) ORDER BY id",
+            newest = {}
+            for row in conn.execute(
+                "SELECT * FROM letters WHERE status IN ('unread','read','working')"
+                " AND recipient_agent=? AND (? IS NULL OR project=?)"
+                " ORDER BY id DESC",
                 (actor, project, project),
-            ).fetchall()
+            ).fetchall():
+                newest.setdefault(row["project"], row)
+            rows = sorted(newest.values(), key=lambda row: row["id"])
         stamp = now_iso()
         for row in rows:
             if row["status"] == "unread":
@@ -2347,8 +2387,10 @@ def list_letters(conn, *, query=None, project=None, status=None,
                  limit=-1):
     """Return letters, active ones first, then newest (or newest only).
 
-    ``addressed_to`` keeps letters whose recipient is that agent or any
-    session; ``status`` is one value or a sequence. Every predicate applies
+    ``addressed_to`` keeps that brain's letters: the rows addressed to it,
+    its own since a letter is its writer's own (a letter written before
+    2026-11-30 to any session belongs to no brain and stays in the unnamed
+    list); ``status`` is one value or a sequence. Every predicate applies
     before LIMIT, so an old unread letter cannot hide behind newer settled
     ones. Each query term must appear in the subject, body or ack body.
     """
@@ -2361,7 +2403,7 @@ def list_letters(conn, *, query=None, project=None, status=None,
         where.append("status IN (%s)" % ",".join("?" * len(statuses)))
         params.extend(statuses)
     if addressed_to is not None:
-        where.append("(recipient_agent=? OR recipient_agent IS NULL)")
+        where.append("recipient_agent=?")
         params.append(addressed_to)
     if worker_agent is not None:
         where.append("worker_agent=?")
@@ -2381,12 +2423,13 @@ def list_letters(conn, *, query=None, project=None, status=None,
 
 
 def letter_counts(conn, *, project=None, addressed_to=None):
-    """Per-status letter counts plus ``total`` and ``active``."""
+    """Per-status letter counts plus ``total`` and ``active``; with
+    ``addressed_to``, that brain's letters (list_letters)."""
     counts = {status: 0 for status in LETTER_STATUSES}
     for row in conn.execute(
         "SELECT status, COUNT(*) AS n FROM letters"
         " WHERE (? IS NULL OR project=?)"
-        " AND (? IS NULL OR recipient_agent=? OR recipient_agent IS NULL)"
+        " AND (? IS NULL OR recipient_agent=?)"
         " GROUP BY status",
         (project, project, addressed_to, addressed_to),
     ):
@@ -3156,24 +3199,24 @@ def cmd_learn(args):
 
 
 def cmd_note(args):
-    """`note` keeps its name and habit; since schema v3 it writes a letter."""
+    """`note` keeps its name and habit; since schema v3 it writes a letter,
+    and since 2026-11-30 only for the writer's own next session."""
     conn = connect()
     try:
         letter_id = add_letter(
             conn, args.title, body=read_body(args.body),
-            recipient_agent=args.to, author_agent=args.agent,
-            project=args.project,
+            author_agent=args.agent, project=args.project,
         )
         row = get_letter(conn, letter_id)
     except ValueError as exc:
         sys.exit(str(exc))
     finally:
         conn.close()
-    print("coop letter #%d recorded → %s" % (
-        letter_id, row["recipient_agent"] or "any future session of %s" % row["project"],
+    print("coop letter #%d recorded for %s's next session in %s" % (
+        letter_id, row["author_agent"], row["project"],
     ))
-    print("(read with `coop.py letter read`; then `letter start %d`, and "
-          "`letter ack %d --body …` when it ships)" % (letter_id, letter_id))
+    print("(that session's `coop.py letter read` prints it; then `letter start"
+          " %d`, and `letter ack %d --body …` when it ships)" % (letter_id, letter_id))
 
 
 def _not_a_todo(conn, entry_id):
@@ -3182,7 +3225,7 @@ def _not_a_todo(conn, entry_id):
     if letter is not None:
         return (
             "coop #%d is a letter (%s), not a todo — letters move with "
-            "`coop.py letter read|start|ack|abandon|supersede %d`"
+            "`coop.py letter read|start|ack|abandon %d`"
             % (entry_id, letter["status"], entry_id)
         )
     return "no todo with id %d" % entry_id
@@ -3385,14 +3428,30 @@ def format_letter(row):
         " by %s" % row["worker_agent"]
         if row["status"] == "working" and row["worker_agent"] else ""
     )
-    return "#%-4d %-8s %s  %s · %s · %s -> %s [%s%s]" % (
+    # A letter is its writer's own; only a letter written before 2026-11-30
+    # shows the brain (or "any session") it was once addressed to.
+    address = (
+        "" if row["recipient_agent"] == row["author_agent"]
+        else " -> %s" % (row["recipient_agent"] or "any session")
+    )
+    return "#%-4d %-8s %s  %s · %s · %s%s [%s%s]" % (
         row["id"], "letter", row["created_at"][:16].replace("T", " "),
-        row["subject"], row["project"], row["author_agent"],
-        row["recipient_agent"] or "any session", row["status"], worker,
+        row["subject"], row["project"], row["author_agent"], address,
+        row["status"], worker,
     )
 
 
-def print_letter(row):
+def letter_abandon_reason(conn, letter_id):
+    """The reason an abandoned letter's ``abandon`` event carries ("" if none)."""
+    row = conn.execute(
+        "SELECT reason FROM coop_events WHERE kind='letter' AND entry_id=?"
+        " AND event='abandon' ORDER BY id DESC LIMIT 1",
+        (int(letter_id),),
+    ).fetchone()
+    return row["reason"] if row is not None else ""
+
+
+def print_letter(row, abandon_reason=""):
     print(format_letter(row))
     print("machine: %s · updated: %s" % (row["machine"], row["updated_at"]))
     if _field(row, "read_count", 0):
@@ -3403,6 +3462,8 @@ def print_letter(row):
         print("\n" + row["body"])
     if row["ack_body"]:
         print("\nack: " + row["ack_body"])
+    if abandon_reason:
+        print("\nabandoned: " + abandon_reason)
     if row["superseded_by"]:
         print("\nsuperseded by letter #%d" % row["superseded_by"])
 
@@ -3499,6 +3560,10 @@ def cmd_show(args):
     r = get_entry(conn, args.id)
     letter = get_letter(conn, args.id)
     learning = get_learning(conn, args.id)
+    abandoned = (
+        letter_abandon_reason(conn, args.id)
+        if letter is not None and letter["status"] == "abandoned" else ""
+    )
     conn.close()
     if r is None and letter is None and learning is None:
         sys.exit("no entry, learning or letter with id %d" % args.id)
@@ -3506,7 +3571,7 @@ def cmd_show(args):
         print_learning(learning)
         return
     if letter is not None:
-        print_letter(letter)
+        print_letter(letter, abandoned)
         if r is not None and r["kind"] == "note":
             print("\n(migrated from note entry #%d at coop schema v3; that entries "
                   "row is a frozen copy, left at status '%s')" % (r["id"], r["status"]))
@@ -3536,14 +3601,17 @@ def cmd_letter_read(args):
     finally:
         conn.close()
     if not rows:
-        print("coop: no unread letters for %s" % agent)
+        print("coop: no live letter for %s" % agent)
         return
     for row in rows:
         print(format_letter(row))
+        if _field(row, "read_count", 0) > 1:
+            print("    (read %d times since it was written)" % row["read_count"])
         for line in (row["body"] or "(no body)").splitlines():
             print("    " + line)
-    print("(now read; `coop.py letter start <id>` when you act on one, "
-          "`coop.py letter ack <id> --body …` when it ships)")
+    print("(read; a live letter is printed again at every start: `coop.py letter"
+          " start <id>` when you act on it, `coop.py letter ack <id> --body …`"
+          " when it ships, `coop.py letter abandon <id> --reason …` if it will not)")
 
 
 def cmd_letter_move(args):
@@ -3553,7 +3621,7 @@ def cmd_letter_move(args):
         row = transition_letter(
             conn, args.id, args.letter_cmd, agent=agent,
             body=read_body(args.body) if args.letter_cmd == "ack" else None,
-            superseded_by=getattr(args, "by", None),
+            reason=args.reason if args.letter_cmd == "abandon" else None,
         )
     except (LetterNotFound, ValueError) as exc:
         sys.exit(str(exc))
@@ -3800,29 +3868,29 @@ def git_line(cwd):
 
 
 def _print_brief_letters(conn, project, agent):
-    """Unread letters addressed to ``agent`` (or any session) and the ones it
-    is working on. A letter read but never started is counted, not listed,
-    so it cannot silently drop out of every session card."""
-    unread = list_letters(
-        conn, project=project, status="unread", addressed_to=agent,
-        limit=-1,
-    )
-    working = list_letters(
-        conn, project=project, status="working", worker_agent=agent,
-        limit=-1,
-    )
-    parked = letter_counts(conn, project=project, addressed_to=agent)["read"]
-    if not (unread or working or parked):
-        return
-
-    hint = " — `coop.py letter read` prints and marks them read" if unread else ""
-    print("Letters : (%s in %s) %s unread · %s working%s" % (
-        agent, project, len(unread), len(working), hint,
+    """``agent``'s live letters in ``project`` — unread, read or working —
+    and any older letter it is working on, each listed so none drops out of
+    the session card. Its body is `letter read`'s to print, at every start
+    while it lives (Coop Quest "a-letter-carries-itself")."""
+    live = list(list_letters(
+        conn, project=project, status=ACTIVE_LETTER_STATUSES,
+        addressed_to=agent, limit=-1,
     ))
-    for row in unread + working:
+    listed = {row["id"] for row in live}
+    live += [
+        row for row in list_letters(
+            conn, project=project, status="working", worker_agent=agent,
+            limit=-1,
+        )
+        if row["id"] not in listed
+    ]
+    if not live:
+        return
+    print("Letters : (%s in %s) %d live — `coop.py letter read` prints it" % (
+        agent, project, len(live),
+    ))
+    for row in live:
         print("  " + format_letter(row))
-    if parked:
-        print("  (%d read but not started — `coop.py letter list`)" % parked)
 
 
 def cmd_brief(args):
@@ -3906,8 +3974,9 @@ def cmd_brief(args):
               " then commit+push, then `coop.py sha <id> <head>`;"
               " non-obvious lesson → `coop.py learn <symptom-slug>"
               " --problem … --resolution …`;"
-              " handoff → `coop.py note` (a letter: `letter read` →"
-              " `letter start <id>` → `letter ack <id> --body …`);"
+              " handoff to your next session → `coop.py note` (a letter:"
+              " `letter read` → `letter start <id>` → `letter ack <id> --body …`);"
+              " another brain → `coop.py send --to <agent>`;"
               " optional collaboration → `coop.py send/inbox/reply`;"
               " before deep debugging → `coop.py search <kw>`.")
         print("━━━━━━━━")
@@ -3992,11 +4061,12 @@ def main(argv=None):
     s.add_argument("--project")
     s.add_argument("--agent")
 
-    s = sub.add_parser("note", help="write a handoff letter (schema v3)")
+    s = sub.add_parser(
+        "note", help="write a handoff letter to your own next session in the"
+        " project (it replaces your live one); another brain: `send`",
+    )
     s.add_argument("title", help="letter subject")
     s.add_argument("-b", "--body", default="", help="letter body; '-' reads stdin")
-    s.add_argument("--to", help="recipient agent; omit for any future "
-                   "session of the project")
     s.add_argument("--project")
     s.add_argument("--agent")
 
@@ -4008,8 +4078,9 @@ def main(argv=None):
     s = sub.add_parser("letter", help="Memory L6 handoff letters")
     letter_sub = s.add_subparsers(dest="letter_cmd", required=True)
     s = letter_sub.add_parser(
-        "read", help="print unread letters addressed to you (or the given "
-        "ids) and mark them read — the only command that does",
+        "read", help="print your live letter in the project (or the given "
+        "ids) and mark it read — the only command that does; a letter already "
+        "read or started is printed again and its read count rises",
     )
     s.add_argument("ids", type=int, nargs="*")
     s.add_argument("--project")
@@ -4017,9 +4088,8 @@ def main(argv=None):
     s.add_argument("--agent")
     for name, help_text in (
         ("start", "read → working: you are acting on it"),
-        ("ack", "working → done: it shipped (body required)"),
-        ("abandon", "unread/read/working → abandoned"),
-        ("supersede", "unread/read/working → superseded"),
+        ("ack", "read/working → done: it shipped (body required)"),
+        ("abandon", "unread/read/working → abandoned, with a reason"),
     ):
         s = letter_sub.add_parser(name, help=help_text)
         s.add_argument("id", type=int)
@@ -4027,9 +4097,10 @@ def main(argv=None):
         if name == "ack":
             s.add_argument("-b", "--body", required=True,
                            help="what shipped; '-' reads stdin")
-        if name == "supersede":
-            s.add_argument("--by", type=int, help="the letter that replaces it")
-    s = letter_sub.add_parser("list", help="letters addressed to you (read-only)")
+        if name == "abandon":
+            s.add_argument("--reason", required=True,
+                           help="why it will not be acted on")
+    s = letter_sub.add_parser("list", help="your letters (read-only)")
     s.add_argument("-n", type=int, default=-1, help="show N rows; -1 (default) reads all")
     s.add_argument("--all", action="store_true",
                    help="include done/abandoned/superseded")
@@ -4464,6 +4535,10 @@ def _office_writer(fn):
         # v5 knows no such argument, and absent means none on a v6 office.
         if params.get("priority") is None:
             params.pop("priority", None)
+        # Likewise a letter move's `reason` (abandon's, since 2026-11-30): an
+        # office from before knows no such argument for read, start or ack.
+        if fn.__name__ == "transition_letter" and params.get("reason") is None:
+            params.pop("reason", None)
         return office_call(fn.__name__, params, path=conn.db_path)
     return routed
 

@@ -17,8 +17,10 @@ Soul, and no half of an identity is ever assembled here.
 The hook is not fail-open for identity. A client that is missing, cannot
 start or prints nothing, and a session whose Soul the store cannot
 name, all end as that same refusal. A refusal is printed alone: no overlay
-that invites work, and no Coop letter is read, because reading marks a handoff
-letter read and a session that will stop must not consume one. The hook still
+that invites work, and no Coop letter is read, because reading is a write: it
+records that a session took the letter up, and a session that will stop takes
+nothing up (Coop Quest "a-letter-carries-itself": a session that died with the
+letter read is not one that died with it unread). The hook still
 exits 0: a harness may drop the output of a hook that failed, and the refusal
 is exactly the text the model must see.
 
@@ -142,7 +144,8 @@ def _append_managed_hook_alive(
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
         try:
             try:
-                existing = journal.read_text(encoding="utf-8").splitlines()
+                with journal.open(encoding="utf-8") as source:
+                    existing = source.readlines()
             except FileNotFoundError:
                 existing = []
             for line in existing:
@@ -717,11 +720,12 @@ def _write_context_copy(text: str, prefix: str) -> Path:
 
 
 def _preserve_coop_context(text: str, agent: str) -> str:
-    """A read letter cannot be recovered by rerunning the unread-only ritual.
+    """Keep the whole startup output when the host window cannot carry it.
 
     Preserve the complete output in a private temporary file before replacing
     it with a read-first pointer. This is a delivery copy, not session memory.
-    The Coop database remains its durable owner.
+    The Coop database remains its durable owner: rerunning `letter read`
+    prints the live letter again, but writes another read.
     """
     try:
         source = _write_context_copy(text, "forrest-coop-context-")
@@ -729,15 +733,15 @@ def _preserve_coop_context(text: str, agent: str) -> str:
         return (
             "--- COOP HANDOFF UNAVAILABLE ---\n"
             f"The complete startup output could not be preserved: {exc}\n"
-            "Letters may already be marked read. Before your first reply, use "
-            f"`python3 tools/coop/coop.py letter list --all --agent {agent}` to find their IDs and "
-            "`python3 tools/coop/coop.py show <id>` to read their bodies."
+            "Your letter may already be marked read. Before your first reply, use "
+            f"`python3 tools/coop/coop.py letter list --agent {agent}` to find it and "
+            "`python3 tools/coop/coop.py show <id>` to read its body."
         )
     return (
         f"--- Coop handoff and session card not inlined (host limit; {len(text):,} chars) ---\n"
         "Read the complete output with the Read tool before your first reply:\n"
         f"{source}\n"
-        "Delivered letters are already marked read; rerunning `letter read` will not repeat them."
+        "Your letter is already marked read; `coop.py show <id>` rereads it without another read."
     )
 
 
