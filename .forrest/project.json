@@ -15,7 +15,7 @@
     "context_key": "app:lotto"
   },
   "integration": {
-    "bundle_version": 37,
+    "bundle_version": 38,
     "scaffold_version": 1,
     "managed_hashes": {
       ".claude/settings.json": "283722f496d591d34969d0d2021cd50c8375f22da22cbb36db8a9ac09a5980d0",
@@ -23,9 +23,9 @@
       ".forrest/session_start.py": "9ca7b0994a51176ea027cb5ef80f1a028ac9fd114cba2566e98a887559f4f68b",
       "AGENTS.md": "d24b6143f6ae88b5cd5b94dce7998ffb0c5ee20bcaa442a1e00e954e159bd3b2",
       "CLAUDE.md": "4641fe2446dbff0b63136798b5835a2610de0e3a83133ae4dda8392d22fcbd69",
-      "tools/coop/coop.py": "2c27338af47e1cc30564a90c1e818f7a89dec94ab2d0997e1cecc1e02230ef78",
+      "tools/coop/coop.py": "46e4e3ca35c91939030337cf32ca50243e812b8af40fb10958f31068e3373fe1",
       "tools/coop/family-ledger.json": "d8b103e1763ce5b46ec4e42ca1276117c1e01ef5620b67d0a4c4a6f84783c1ef",
-      "tools/coop/manifest.json": "86fde42de5ab59247e552784c4ae6126ac7712f820bcd41e094d265b2fe1d2ce"
+      "tools/coop/manifest.json": "9cef9760f0987fe451b6e027a8f3b7ff3634c111ba9515e80092b61b5cccbaab"
     },
     "guard_hashes": {
       ".claude/settings.json": "3ff7e6dea5330820554c57cbaec0de171697006be74979f8999a21480405e790",
@@ -33,9 +33,9 @@
       ".forrest/session_start.py": "9ca7b0994a51176ea027cb5ef80f1a028ac9fd114cba2566e98a887559f4f68b",
       "AGENTS.md": "bad410d32bc8fcb2a0e829997353153acf56932ba54357a6878a20eaf1d3da0a",
       "CLAUDE.md": "0227535bcdc951a736393b1cbd0a141ad33aa2d2eba421f941e2f00dabc77265",
-      "tools/coop/coop.py": "2c27338af47e1cc30564a90c1e818f7a89dec94ab2d0997e1cecc1e02230ef78",
+      "tools/coop/coop.py": "46e4e3ca35c91939030337cf32ca50243e812b8af40fb10958f31068e3373fe1",
       "tools/coop/family-ledger.json": "d8b103e1763ce5b46ec4e42ca1276117c1e01ef5620b67d0a4c4a6f84783c1ef",
-      "tools/coop/manifest.json": "86fde42de5ab59247e552784c4ae6126ac7712f820bcd41e094d265b2fe1d2ce"
+      "tools/coop/manifest.json": "9cef9760f0987fe451b6e027a8f3b7ff3634c111ba9515e80092b61b5cccbaab"
     },
     "scaffold_hashes": {
       "PROJECT_BRIEF.md": "cc7b996cecf6b7377b5459f9477fd85cb25f3d02d05c7eee48381fac16da28c4"

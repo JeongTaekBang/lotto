@@ -183,7 +183,7 @@ HANDOFF_STEMS = (
     "handoff", "handover", "session-notes", "session-state",
     "new-session-reminder", "context-dump",
 )
-COOP_SCHEMA_VERSION = 6
+COOP_SCHEMA_VERSION = 7
 # Settled client receipt files (committed / rejected) are deleted after a
 # day, checked at most hourly; uncertain ones stay until reconciled (Coop
 # Quest "the-owner-file-fails-closed").
@@ -362,6 +362,12 @@ CREATE TABLE IF NOT EXISTS review_rounds (
 # Created by the v3 migration inside its own transaction (not by the
 # pre-migration _TABLE_SCHEMA script), so the table, the copied notes and the
 # version stamp commit together or not at all.
+# Schema v7: what the letter's row keeps of its own life — why it closed, and
+# when it was first read, started and closed ("전이마다 자기 시각을 찍으니 행
+# 하나가 그 감식 흔적을 통째로 들고 다녀"). Added by ALTER, as v5's read_count
+# and last_read_at were, so the v3 table below stays the shape v3 made.
+_LETTER_TRACE_COLUMNS = ("close_reason", "read_at", "started_at", "closed_at")
+
 _LETTERS_TABLE = """
 CREATE TABLE IF NOT EXISTS letters (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -674,6 +680,54 @@ def _migrate_schema(conn):
             if "priority" not in _table_columns(conn, "entries"):
                 conn.execute("ALTER TABLE entries ADD COLUMN priority TEXT NOT NULL DEFAULT ''")
             conn.execute("PRAGMA user_version=6")
+        if current < 7:
+            # Coop Quest "a-letter-carries-itself" (2026-11-30, Forrest
+            # #4207): a letter's row carries its own forensic trace — "전이마다
+            # 자기 시각을 찍으니 행 하나가 그 감식 흔적을 통째로 들고 다녀" —
+            # and why it closed: "상태와 close_reason은 superseded가 되고",
+            # "abandon은 살아 있는 편지를 이유와 함께 닫고". Four additive
+            # columns with defaults, so an older client's INSERT list still
+            # fits. Rows written before take what coop_events kept (since
+            # schema v5); a value no record holds stays empty rather than
+            # guessed. A rollback drops the four and steps the version back.
+            for column in _LETTER_TRACE_COLUMNS:
+                if column not in _table_columns(conn, "letters"):
+                    conn.execute(
+                        "ALTER TABLE letters ADD COLUMN %s TEXT NOT NULL DEFAULT ''" % column,
+                    )
+            conn.execute(
+                "UPDATE letters SET close_reason='superseded'"
+                " WHERE status='superseded' AND close_reason=''"
+            )
+            conn.execute(
+                "UPDATE letters SET close_reason=COALESCE((SELECT e.reason FROM coop_events e"
+                " WHERE e.kind='letter' AND e.entry_id=letters.id AND e.event='abandon'"
+                " ORDER BY e.id DESC LIMIT 1), '')"
+                " WHERE status='abandoned' AND close_reason=''"
+            )
+            # The first read is the read event; a letter read once and never
+            # since has it as its last read too.
+            conn.execute(
+                "UPDATE letters SET read_at=COALESCE((SELECT e.at FROM coop_events e"
+                " WHERE e.kind='letter' AND e.entry_id=letters.id AND e.event='read'"
+                " ORDER BY e.id LIMIT 1),"
+                " CASE WHEN read_count=1 THEN last_read_at ELSE '' END)"
+                " WHERE read_at='' AND read_count>0"
+            )
+            conn.execute(
+                "UPDATE letters SET started_at=COALESCE((SELECT e.at FROM coop_events e"
+                " WHERE e.kind='letter' AND e.entry_id=letters.id AND e.event='start'"
+                " ORDER BY e.id LIMIT 1), '')"
+                " WHERE started_at='' AND worker_agent!=''"
+            )
+            conn.execute(
+                "UPDATE letters SET closed_at=COALESCE((SELECT e.at FROM coop_events e"
+                " WHERE e.kind='letter' AND e.entry_id=letters.id"
+                " AND e.event IN ('ack','abandon','supersede')"
+                " ORDER BY e.id DESC LIMIT 1), '')"
+                " WHERE closed_at='' AND status IN ('done','abandoned','superseded')"
+            )
+            conn.execute("PRAGMA user_version=7")
         conn.commit()
     except Exception:
         conn.rollback()
@@ -2172,8 +2226,9 @@ def add_letter(conn, subject, *, body="", recipient_agent=None,
         for old in stale:
             conn.execute(
                 "UPDATE letters SET status='superseded', superseded_by=?,"
-                " updated_at=? WHERE id=? AND status=?",
-                (letter_id, created, old["id"], old["status"]),
+                " close_reason='superseded', closed_at=?, updated_at=?"
+                " WHERE id=? AND status=?",
+                (letter_id, created, created, old["id"], old["status"]),
             )
             _record_event(
                 conn, "letter", old["id"], "supersede", author,
@@ -2293,17 +2348,30 @@ def transition_letter(conn, letter_id, action, *, agent, body=None,
             )
             conn.commit()
             return get_letter(conn, letter_id)
+        # Each move stamps its own time on the row ("전이마다 자기 시각을
+        # 찍으니"): the first read, the start, and the close, with the reason
+        # an abandon carries.
         bump = 1 if action == "read" else 0
+        started = 1 if action == "start" else 0
+        closed = 1 if action in ("ack", "abandon") else 0
         cur = conn.execute(
             "UPDATE letters SET status=?, worker_agent=?, ack_body=?,"
             " read_count=read_count+?,"
             " last_read_at=CASE WHEN ?=1 THEN ? ELSE last_read_at END,"
+            " read_at=CASE WHEN ?=1 THEN ? ELSE read_at END,"
+            " started_at=CASE WHEN ?=1 THEN ? ELSE started_at END,"
+            " closed_at=CASE WHEN ?=1 THEN ? ELSE closed_at END,"
+            " close_reason=?,"
             " updated_at=? WHERE id=? AND status=?",
             (
                 target,
                 actor if action == "start" else row["worker_agent"],
                 row["ack_body"] if ack_body is None else ack_body,
                 bump, bump, stamp,
+                bump, stamp,
+                started, stamp,
+                closed, stamp,
+                why if action == "abandon" else row["close_reason"],
                 stamp, letter_id, row["status"],
             ),
         )
@@ -2361,8 +2429,9 @@ def read_letters(conn, *, agent, project=None, letter_ids=None):
                 # (Coop Quest "a-letter-carries-itself": reading is a write).
                 conn.execute(
                     "UPDATE letters SET status='read', read_count=read_count+1,"
-                    " last_read_at=?, updated_at=? WHERE id=? AND status='unread'",
-                    (stamp, stamp, row["id"]),
+                    " read_at=?, last_read_at=?, updated_at=?"
+                    " WHERE id=? AND status='unread'",
+                    (stamp, stamp, stamp, row["id"]),
                 )
                 _record_event(
                     conn, "letter", row["id"], "read", actor,
@@ -3440,29 +3509,28 @@ def format_letter(row):
     )
 
 
-def letter_abandon_reason(conn, letter_id):
-    """The reason an abandoned letter's ``abandon`` event carries ("" if none)."""
-    row = conn.execute(
-        "SELECT reason FROM coop_events WHERE kind='letter' AND entry_id=?"
-        " AND event='abandon' ORDER BY id DESC LIMIT 1",
-        (int(letter_id),),
-    ).fetchone()
-    return row["reason"] if row is not None else ""
-
-
-def print_letter(row, abandon_reason=""):
+def print_letter(row):
     print(format_letter(row))
     print("machine: %s · updated: %s" % (row["machine"], row["updated_at"]))
+    # The row's own trace (schema v7): a time no record kept stays unsaid.
+    trace = [
+        "%s: %s" % (label, _field(row, column))
+        for label, column in (("first read", "read_at"), ("started", "started_at"),
+                              ("closed", "closed_at"))
+        if _field(row, column)
+    ]
     if _field(row, "read_count", 0):
-        print("read %d time(s) · last read: %s" % (
+        trace.append("read %d time(s) · last read: %s" % (
             row["read_count"], _field(row, "last_read_at") or "?",
         ))
+    if trace:
+        print(" · ".join(trace))
     if row["body"]:
         print("\n" + row["body"])
     if row["ack_body"]:
         print("\nack: " + row["ack_body"])
-    if abandon_reason:
-        print("\nabandoned: " + abandon_reason)
+    if row["status"] == "abandoned" and _field(row, "close_reason"):
+        print("\nabandoned: " + row["close_reason"])
     if row["superseded_by"]:
         print("\nsuperseded by letter #%d" % row["superseded_by"])
 
@@ -3559,10 +3627,6 @@ def cmd_show(args):
     r = get_entry(conn, args.id)
     letter = get_letter(conn, args.id)
     learning = get_learning(conn, args.id)
-    abandoned = (
-        letter_abandon_reason(conn, args.id)
-        if letter is not None and letter["status"] == "abandoned" else ""
-    )
     conn.close()
     if r is None and letter is None and learning is None:
         sys.exit("no entry, learning or letter with id %d" % args.id)
@@ -3570,7 +3634,7 @@ def cmd_show(args):
         print_learning(learning)
         return
     if letter is not None:
-        print_letter(letter, abandoned)
+        print_letter(letter)
         if r is not None and r["kind"] == "note":
             print("\n(migrated from note entry #%d at coop schema v3; that entries "
                   "row is a frozen copy, left at status '%s')" % (r["id"], r["status"]))
