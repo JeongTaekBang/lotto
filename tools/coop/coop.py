@@ -12,9 +12,9 @@ Letters are Memory L6's past-self → future-self handoffs (schema v3): a
 dedicated table with a six-state machine — unread → read → working → done,
 plus abandoned / superseded. A letter is its writer's own (Coop Quest
 "a-letter-carries-itself": `from_brain == to_brain`): `note` writes one for
-the same brain's next session in the project and names no other recipient,
-and the brain keeps at most one live letter there. Another brain gets a
-message (`send`). The session ritual is `letter read` (the only command that
+the same brain's next session, wherever that session starts, and names no
+other recipient; the brain keeps at most one live letter. Another brain gets
+a message (`send`). The session ritual is `letter read` (the only command that
 marks a letter read; it prints the live letter again while it lives),
 `letter start <id>` when acting on it, `letter ack <id> --body …` when it
 shipped, or `letter abandon <id> --reason …`. A take from a terminal (`take`, `message-claim`) is a take the
@@ -2065,14 +2065,15 @@ def list_projects(conn):
 #
 # A letter is its writer's own (Coop Quest "a-letter-carries-itself"):
 # "쓰는 쪽 정체성을 한 번 확정해서 두 칼럼에 똑같이 넣을 뿐이야", so since
-# 2026-11-30 ``recipient_agent`` holds the author. A brain's letters in a
-# project are the rows addressed to it; the next session there reads the
-# newest live one ("다음 세션은 편지를 딱 하나 읽어. 제일 최근의 살아 있는
-# 편지"). The project is the place that session starts in: the letter took
-# the place of a repository's top-level NEW-SESSION-REMINDER.md, which the
-# session starting there read ("markdown-was-never-multi-writer"). Rows
-# written before name another brain or none (any session of the project);
-# they keep their history and their author may still close them.
+# 2026-11-30 ``recipient_agent`` holds the author. A brain's letters are the
+# rows addressed to it, in whatever project they were written: "At most one
+# letter per brain is ever in unread / read / working." Its next session reads
+# the newest live one wherever it starts ("다음 세션은 편지를 딱 하나 읽어.
+# 제일 최근의 살아 있는 편지"). The ledger gives todos and history a scope
+# ("scope는 그 일이 벌어진 저장소야") and letters none; ``project`` is only
+# where a letter was written. Rows written before name another brain or none
+# (any session of the project); they keep their history and their author may
+# still close them.
 
 
 def _next_ledger_id(conn):
@@ -2158,15 +2159,15 @@ def add_letter(conn, subject, *, body="", recipient_agent=None,
         _reserve_entry_id(conn, letter_id)
         # One live letter per brain (Coop Quest "a-letter-carries-itself"):
         # "write_letter는 새 편지를 넣고 나서, 같은 브레인의 다른 살아 있는
-        # 편지를 전부 대체해" — every other live letter this brain's next
-        # session in the project would read, whoever wrote an older one.
-        # Each keeps its reads and start, points at the new id and gets its
-        # own event, so the chain reads both ways.
+        # 편지를 전부 대체해" — every other live letter addressed to this
+        # brain, in any project, whoever wrote an older one. Each keeps its
+        # reads and start, points at the new id and gets its own event, so
+        # the chain reads both ways.
         stale = conn.execute(
-            "SELECT id, status FROM letters WHERE project=? AND recipient_agent=?"
+            "SELECT id, status FROM letters WHERE recipient_agent=?"
             " AND status IN ('unread','read','working')"
             " AND id != ? ORDER BY id",
-            (scope, recipient, letter_id),
+            (recipient, letter_id),
         ).fetchall()
         for old in stale:
             conn.execute(
@@ -2177,7 +2178,7 @@ def add_letter(conn, subject, *, body="", recipient_agent=None,
             _record_event(
                 conn, "letter", old["id"], "supersede", author,
                 from_status=old["status"], to_status="superseded",
-                reason="the same brain's newer letter in the project",
+                reason="the same brain's newer letter",
                 payload={"superseded_by": letter_id},
             )
         conn.commit()
@@ -2322,14 +2323,15 @@ def transition_letter(conn, letter_id, action, *, agent, body=None,
 def read_letters(conn, *, agent, project=None, letter_ids=None):
     """Read letters and return them: the `letter read` ritual.
 
-    Without ids, ``agent``'s live letter in ``project`` — its newest letter
-    still unread, read or working, one per project when ``project`` is None
-    ("다음 세션은 편지를 딱 하나 읽어. 제일 최근의 살아 있는 편지"). With
-    ids, exactly those letters; each must be live and ``agent``'s to read,
-    and one refusal rolls the whole call back. The first read is the
-    transition; a later read of a live letter returns it again and only its
-    count and time move. Only an explicit read writes — `brief` and
-    `letter list` never mark anything read.
+    Without ids, ``agent``'s live letter: its newest letter still unread,
+    read or working, in whatever project it was written ("다음 세션은 편지를
+    딱 하나 읽어. 제일 최근의 살아 있는 편지"). ``project`` is taken from
+    clients exported before this rule and not used. With ids, exactly those
+    letters; each must be live and ``agent``'s to read, and one refusal
+    rolls the whole call back. The first read is the transition; a later
+    read of a live letter returns it again and only its count and time
+    move. Only an explicit read writes — `brief` and `letter list` never
+    mark anything read.
     """
     actor = (agent or "").strip()
     if not actor:
@@ -2346,15 +2348,12 @@ def read_letters(conn, *, agent, project=None, letter_ids=None):
                 _check_transition(row, "read", actor)
                 rows.append(row)
         else:
-            newest = {}
-            for row in conn.execute(
+            newest = conn.execute(
                 "SELECT * FROM letters WHERE status IN ('unread','read','working')"
-                " AND recipient_agent=? AND (? IS NULL OR project=?)"
-                " ORDER BY id DESC",
-                (actor, project, project),
-            ).fetchall():
-                newest.setdefault(row["project"], row)
-            rows = sorted(newest.values(), key=lambda row: row["id"])
+                " AND recipient_agent=? ORDER BY id DESC",
+                (actor,),
+            ).fetchone()
+            rows = [] if newest is None else [newest]
         stamp = now_iso()
         for row in rows:
             if row["status"] == "unread":
@@ -3212,7 +3211,7 @@ def cmd_note(args):
         sys.exit(str(exc))
     finally:
         conn.close()
-    print("coop letter #%d recorded for %s's next session in %s" % (
+    print("coop letter #%d recorded for %s's next session (written in %s)" % (
         letter_id, row["author_agent"], row["project"],
     ))
     print("(that session's `coop.py letter read` prints it; then `letter start"
@@ -3590,12 +3589,7 @@ def cmd_letter_read(args):
     agent = detect_agent(args.agent)
     conn = connect()
     try:
-        rows = read_letters(
-            conn,
-            agent=agent,
-            project=None if args.all_projects else detect_project(args.project),
-            letter_ids=args.ids,
-        )
+        rows = read_letters(conn, agent=agent, letter_ids=args.ids)
     except (LetterNotFound, ValueError) as exc:
         sys.exit(str(exc))
     finally:
@@ -3636,7 +3630,7 @@ def cmd_letter_list(args):
     try:
         rows = list_letters(
             conn,
-            project=None if args.all_projects else detect_project(args.project),
+            project=args.project,
             status=None if args.all else ACTIVE_LETTER_STATUSES,
             addressed_to=agent,
             limit=-1,
@@ -3867,27 +3861,26 @@ def git_line(cwd):
         os.path.basename(top), branch, state, sync), warns
 
 
-def _print_brief_letters(conn, project, agent):
-    """``agent``'s live letters in ``project`` — unread, read or working —
-    and any older letter it is working on, each listed so none drops out of
-    the session card. Its body is `letter read`'s to print, at every start
-    while it lives (Coop Quest "a-letter-carries-itself")."""
+def _print_brief_letters(conn, agent):
+    """``agent``'s live letters — unread, read or working, in whatever
+    project they were written — and any older letter it is working on, each
+    listed so none drops out of the session card. Its body is `letter
+    read`'s to print, at every start while it lives (Coop Quest
+    "a-letter-carries-itself")."""
     live = list(list_letters(
-        conn, project=project, status=ACTIVE_LETTER_STATUSES,
-        addressed_to=agent, limit=-1,
+        conn, status=ACTIVE_LETTER_STATUSES, addressed_to=agent, limit=-1,
     ))
     listed = {row["id"] for row in live}
     live += [
         row for row in list_letters(
-            conn, project=project, status="working", worker_agent=agent,
-            limit=-1,
+            conn, status="working", worker_agent=agent, limit=-1,
         )
         if row["id"] not in listed
     ]
     if not live:
         return
-    print("Letters : (%s in %s) %d live — `coop.py letter read` prints it" % (
-        agent, project, len(live),
+    print("Letters : (%s) %d live — `coop.py letter read` prints it" % (
+        agent, len(live),
     ))
     for row in live:
         print("  " + format_letter(row))
@@ -3915,7 +3908,7 @@ def cmd_brief(args):
         agent = detect_agent(args.agent)
         # Read-only by contract: only an explicit `letter read` marks a
         # letter read, so the card lists what is waiting without moving it.
-        _print_brief_letters(conn, project, agent)
+        _print_brief_letters(conn, agent)
         # The agent's and unassigned active todos, plus the ones it has
         # taken whoever they were assigned to; a take is shown, never reaped.
         todos = {
@@ -4062,8 +4055,8 @@ def main(argv=None):
     s.add_argument("--agent")
 
     s = sub.add_parser(
-        "note", help="write a handoff letter to your own next session in the"
-        " project (it replaces your live one); another brain: `send`",
+        "note", help="write a handoff letter to your own next session,"
+        " wherever it starts (it replaces your live one); another brain: `send`",
     )
     s.add_argument("title", help="letter subject")
     s.add_argument("-b", "--body", default="", help="letter body; '-' reads stdin")
@@ -4078,13 +4071,12 @@ def main(argv=None):
     s = sub.add_parser("letter", help="Memory L6 handoff letters")
     letter_sub = s.add_subparsers(dest="letter_cmd", required=True)
     s = letter_sub.add_parser(
-        "read", help="print your live letter in the project (or the given "
-        "ids) and mark it read — the only command that does; a letter already "
-        "read or started is printed again and its read count rises",
+        "read", help="print your live letter (or the given ids), in whatever "
+        "project it was written, and mark it read — the only command that "
+        "does; a letter already read or started is printed again and its "
+        "read count rises",
     )
     s.add_argument("ids", type=int, nargs="*")
-    s.add_argument("--project")
-    s.add_argument("--all-projects", action="store_true")
     s.add_argument("--agent")
     for name, help_text in (
         ("start", "read → working: you are acting on it"),
@@ -4100,12 +4092,13 @@ def main(argv=None):
         if name == "abandon":
             s.add_argument("--reason", required=True,
                            help="why it will not be acted on")
-    s = letter_sub.add_parser("list", help="your letters (read-only)")
+    s = letter_sub.add_parser(
+        "list", help="your letters, in every project (read-only)",
+    )
     s.add_argument("-n", type=int, default=-1, help="show N rows; -1 (default) reads all")
     s.add_argument("--all", action="store_true",
                    help="include done/abandoned/superseded")
-    s.add_argument("--all-projects", action="store_true")
-    s.add_argument("--project")
+    s.add_argument("--project", help="only the letters written in this project")
     s.add_argument("--agent")
 
     s = sub.add_parser("sha")
@@ -4527,7 +4520,8 @@ def _office_writer(fn):
                              ("author_agent", detect_agent), ("sender_agent", detect_agent),
                              ("machine", detect_machine), ("origin", declare_origin)):
             if key in params and not params[key]:
-                # None on read_letters means all projects, not caller project.
+                # A brain's letter is read in whatever project it was written;
+                # read_letters takes no caller project.
                 if fn.__name__ == "read_letters" and key == "project":
                     continue
                 params[key] = default()
