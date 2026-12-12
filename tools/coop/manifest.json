@@ -1,14 +1,18 @@
 {
   "source": "bjtCoop",
-  "source_commit": "5622395b75bee5777f8a5c67b1ebf9d9207a148a",
+  "source_commit": "95545f7d63a728bfc1c4e287cfe4306766904923",
   "files": {
     "coop.py": {
       "source_path": "coop/compat.py",
-      "sha256": "46e4e3ca35c91939030337cf32ca50243e812b8af40fb10958f31068e3373fe1"
+      "sha256": "4e4d2ddfc31fa836172f210fe6f1d4fd9bb004e69920b23b2c9a4f56b764fdd9"
     },
     "family-ledger.json": {
       "source_path": "coop/family-ledger.json",
-      "sha256": "d8b103e1763ce5b46ec4e42ca1276117c1e01ef5620b67d0a4c4a6f84783c1ef"
+      "sha256": "89dbee5b7041b2bb26c48e3d9c1620d934b1357427b7e0e8ceba6d81d4cfbc16"
+    },
+    "kit_family_endpoints.py": {
+      "source_path": "coop/kit_family_endpoints.py",
+      "sha256": "c7a116bdf9c06e19b11d3dd04daa6724b57ad31f6baa282be1efb3d2a19b178f"
     }
   }
 }

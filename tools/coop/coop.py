@@ -81,6 +81,7 @@ Env: COOP_DB_PATH (default $HOME/forrest-db/coop.db, override for tests),
 
 import argparse
 import functools
+import importlib.util
 import inspect
 from contextlib import contextmanager
 import datetime as dt
@@ -183,7 +184,7 @@ HANDOFF_STEMS = (
     "handoff", "handover", "session-notes", "session-state",
     "new-session-reminder", "context-dump",
 )
-COOP_SCHEMA_VERSION = 7
+COOP_SCHEMA_VERSION = 8
 # Settled client receipt files (committed / rejected) are deleted after a
 # day, checked at most hourly; uncertain ones stay until reconciled (Coop
 # Quest "the-owner-file-fails-closed").
@@ -728,6 +729,19 @@ def _migrate_schema(conn):
                 " WHERE closed_at='' AND status IN ('done','abandoned','superseded')"
             )
             conn.execute("PRAGMA user_version=7")
+        if current < 8:
+            # Before letters spanned projects, one recipient could have a
+            # live handoff in each. A later handoff still replaces an older
+            # one when the recipient has already finished the later one.
+            latest = conn.execute(
+                "SELECT recipient_agent, MAX(id) AS id FROM letters"
+                " WHERE recipient_agent IS NOT NULL GROUP BY recipient_agent"
+                " HAVING MIN(CASE WHEN status IN ('unread','read','working') THEN id END) < MAX(id)"
+            ).fetchall()
+            for row in latest:
+                _supersede_older_letters(conn, row["recipient_agent"], row["id"], "migration",
+                                        now_iso(), "reconciled cross-project handoffs at schema v8")
+            conn.execute("PRAGMA user_version=8")
         conn.commit()
     except Exception:
         conn.rollback()
@@ -915,11 +929,42 @@ def detect_machine():
     return os.environ.get("COOP_MACHINE") or socket.gethostname().split(".")[0]
 
 
+_family_kit_module = None
+
+
+def _family_kit():
+    """The Sibling Kit copy shipped beside this client (Backend L9: every
+    Python member reads the family through its own vendored
+    `kit_family_endpoints.py`), loaded by its file: this client is itself
+    loaded by file location, with nothing on sys.path."""
+    global _family_kit_module
+    if _family_kit_module is None:
+        path = Path(__file__).with_name("kit_family_endpoints.py")
+        spec = importlib.util.spec_from_file_location("coop_compat_family_kit", path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"no Sibling Kit copy at {path}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _family_kit_module = module
+    return _family_kit_module
+
+
 def _family_ledger():
-    """Read one canonical role declaration; the export is only its fallback."""
-    explicit = os.environ.get("FORREST_FAMILY_LEDGER", "").strip()
-    live = Path(explicit).expanduser() if explicit else Path.home() / "bjtPersonalProjects/bjtForrest/config/family-ledger.json"
-    for path in (live, Path(__file__).with_name("family-ledger.json")):
+    """Read one canonical role declaration; the export is only its fallback.
+
+    The live declaration is the family ledger where the kit copy beside this
+    client finds it: `FORREST_FAMILY_LEDGER`, else the ledger's checkout
+    beside the main checkout this client sits in. A ledger that cannot be
+    found or read answers with the export baked at the last bundle sync
+    (Backend L9: "ledger 를 못 읽으면 마지막 kit sync 때 구운 표로 답하고").
+    """
+    paths = []
+    try:
+        paths.append(Path(_family_kit().ledger_path()))
+    except (OSError, ImportError):
+        pass
+    paths.append(Path(__file__).with_name("family-ledger.json"))
+    for path in paths:
         try:
             value = json.loads(path.read_text())
             roles, machines = value["roles"], value["machines"]
@@ -2173,6 +2218,23 @@ def _reserve_entry_id(conn, ledger_id):
     )
 
 
+def _supersede_older_letters(conn, recipient, letter_id, actor, stamp, reason):
+    """Close the recipient's older live handoffs inside the caller's transaction."""
+    older = conn.execute(
+        "SELECT id, status FROM letters WHERE recipient_agent=?"
+        " AND status IN ('unread','read','working') AND id < ? ORDER BY id",
+        (recipient, letter_id),
+    ).fetchall()
+    for row in older:
+        conn.execute(
+            "UPDATE letters SET status='superseded', superseded_by=?,"
+            " close_reason='superseded', closed_at=?, updated_at=? WHERE id=?",
+            (letter_id, stamp, stamp, row["id"]),
+        )
+        _record_event(conn, "letter", row["id"], "supersede", actor, from_status=row["status"],
+                      to_status="superseded", reason=reason, payload={"superseded_by": letter_id})
+
+
 def add_letter(conn, subject, *, body="", recipient_agent=None,
                author_agent=None, project=None, machine=None):
     """Write one unread letter for the author's next session; return its id.
@@ -2217,25 +2279,7 @@ def add_letter(conn, subject, *, body="", recipient_agent=None,
         # brain, in any project, whoever wrote an older one. Each keeps its
         # reads and start, points at the new id and gets its own event, so
         # the chain reads both ways.
-        stale = conn.execute(
-            "SELECT id, status FROM letters WHERE recipient_agent=?"
-            " AND status IN ('unread','read','working')"
-            " AND id != ? ORDER BY id",
-            (recipient, letter_id),
-        ).fetchall()
-        for old in stale:
-            conn.execute(
-                "UPDATE letters SET status='superseded', superseded_by=?,"
-                " close_reason='superseded', closed_at=?, updated_at=?"
-                " WHERE id=? AND status=?",
-                (letter_id, created, created, old["id"], old["status"]),
-            )
-            _record_event(
-                conn, "letter", old["id"], "supersede", author,
-                from_status=old["status"], to_status="superseded",
-                reason="the same brain's newer letter",
-                payload={"superseded_by": letter_id},
-            )
+        _supersede_older_letters(conn, recipient, letter_id, author, created, "the same brain's newer letter")
         conn.commit()
         return letter_id
     except Exception:

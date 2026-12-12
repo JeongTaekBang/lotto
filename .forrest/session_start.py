@@ -99,6 +99,13 @@ _GUARDED_PATHS = (
     ".forrest/session_start.py",
     "tools/coop/coop.py",
 )
+# The Coop export's files beside its client, with the integration bundle that
+# first shipped each (the backend's `project_integration_files.COOP_SUPPORT_SINCE`).
+_COOP_SUPPORT_SINCE = (
+    ("tools/coop/family-ledger.json", 30),
+    ("tools/coop/manifest.json", 30),
+    ("tools/coop/kit_family_endpoints.py", 40),
+)
 
 
 def _sha256(content: bytes) -> str:
@@ -315,8 +322,8 @@ def verify_integration(repo_root: Path) -> list[str]:
         slug = manifest.get("slug") if isinstance(manifest, dict) else None
         guarded_paths = _GUARDED_PATHS
         version = integration.get("bundle_version") if isinstance(integration, dict) else None
-        if type(version) is int and version >= 30:
-            guarded_paths += ("tools/coop/family-ledger.json", "tools/coop/manifest.json")
+        if type(version) is int:
+            guarded_paths += tuple(path for path, since in _COOP_SUPPORT_SINCE if version >= since)
         if not isinstance(guards, dict) or set(guards) != set(guarded_paths):
             raise ValueError("manifest guard_hashes are unavailable or incomplete")
         if (
