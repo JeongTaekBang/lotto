@@ -944,7 +944,10 @@ def _family_kit():
         if spec is None or spec.loader is None:
             raise ImportError(f"no Sibling Kit copy at {path}")
         module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        # An adopted project may have no ignore rules. A ledger read must
+        # leave no __pycache__ that would block its next guarded upgrade.
+        # Compile only this file in memory without changing process flags.
+        exec(compile(path.read_bytes(), str(path), "exec", dont_inherit=True), vars(module))
         _family_kit_module = module
     return _family_kit_module
 

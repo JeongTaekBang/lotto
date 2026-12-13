@@ -15,7 +15,7 @@
     "context_key": "app:lotto"
   },
   "integration": {
-    "bundle_version": 40,
+    "bundle_version": 41,
     "scaffold_version": 1,
     "managed_hashes": {
       ".claude/settings.json": "283722f496d591d34969d0d2021cd50c8375f22da22cbb36db8a9ac09a5980d0",
@@ -23,10 +23,10 @@
       ".forrest/session_start.py": "c5a45804c8a03253d92ec0acb154e2154f66adbca890ed94cea34b46c3bc01d0",
       "AGENTS.md": "d24b6143f6ae88b5cd5b94dce7998ffb0c5ee20bcaa442a1e00e954e159bd3b2",
       "CLAUDE.md": "4641fe2446dbff0b63136798b5835a2610de0e3a83133ae4dda8392d22fcbd69",
-      "tools/coop/coop.py": "4e4d2ddfc31fa836172f210fe6f1d4fd9bb004e69920b23b2c9a4f56b764fdd9",
+      "tools/coop/coop.py": "21f0c957518a932c26e6f6a680ee5050af40c0680332f7c5187bf140ee09219a",
       "tools/coop/family-ledger.json": "89dbee5b7041b2bb26c48e3d9c1620d934b1357427b7e0e8ceba6d81d4cfbc16",
       "tools/coop/kit_family_endpoints.py": "c7a116bdf9c06e19b11d3dd04daa6724b57ad31f6baa282be1efb3d2a19b178f",
-      "tools/coop/manifest.json": "07ebaed458611487a1f1522a8aad4f018a7e2ddc33b2ec81a8b006825e05dae4"
+      "tools/coop/manifest.json": "99564b0f9afd470ed11f39a28f468de7a97d661b044438a42c9ace1edbe4e246"
     },
     "guard_hashes": {
       ".claude/settings.json": "3ff7e6dea5330820554c57cbaec0de171697006be74979f8999a21480405e790",
@@ -34,10 +34,10 @@
       ".forrest/session_start.py": "c5a45804c8a03253d92ec0acb154e2154f66adbca890ed94cea34b46c3bc01d0",
       "AGENTS.md": "bad410d32bc8fcb2a0e829997353153acf56932ba54357a6878a20eaf1d3da0a",
       "CLAUDE.md": "0227535bcdc951a736393b1cbd0a141ad33aa2d2eba421f941e2f00dabc77265",
-      "tools/coop/coop.py": "4e4d2ddfc31fa836172f210fe6f1d4fd9bb004e69920b23b2c9a4f56b764fdd9",
+      "tools/coop/coop.py": "21f0c957518a932c26e6f6a680ee5050af40c0680332f7c5187bf140ee09219a",
       "tools/coop/family-ledger.json": "89dbee5b7041b2bb26c48e3d9c1620d934b1357427b7e0e8ceba6d81d4cfbc16",
       "tools/coop/kit_family_endpoints.py": "c7a116bdf9c06e19b11d3dd04daa6724b57ad31f6baa282be1efb3d2a19b178f",
-      "tools/coop/manifest.json": "07ebaed458611487a1f1522a8aad4f018a7e2ddc33b2ec81a8b006825e05dae4"
+      "tools/coop/manifest.json": "99564b0f9afd470ed11f39a28f468de7a97d661b044438a42c9ace1edbe4e246"
     },
     "scaffold_hashes": {
       "PROJECT_BRIEF.md": "cc7b996cecf6b7377b5459f9477fd85cb25f3d02d05c7eee48381fac16da28c4"
